@@ -34,10 +34,11 @@
 │       │       ├──             POST/GET (list)
 │       │       └── {pm_id}/    GET/DELETE
 │       ├── registry/
+│       │   ├──                 GET/POST/DELETE (org-level registry lifecycle)
 │       │   ├── repositories/   GET (list, read-only)
 │       │   └── robot-accounts/
 │       │       ├──             POST/GET (list)
-│       │       └── {ra_id}/    GET/PUT/DELETE
+│       │       └── {ra_id}/    DELETE
 │       ├── tickets/
 │       │   ├──                 POST/GET (list)
 │       │   └── {ticket_id}/
