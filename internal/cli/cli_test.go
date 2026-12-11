@@ -268,7 +268,8 @@ func TestAuthStatusWithOrgID(t *testing.T) {
 	h := newHarness(t).signedIn()
 	h.env["NORKEEL_ORGANIZATION_ID"] = h.api.org.Id.String()
 	out, errOut, code := h.run("auth", "status")
-	if code != 0 || !strings.Contains(out, "Acme (acme") || strings.Contains(out, testToken) {
+	if code != 0 || !strings.Contains(out, "Acme (acme") || strings.Contains(out, testToken) ||
+		!strings.Contains(out, "norkeel_01234567… from ") {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
 	}
 	out, _, code = h.run("auth", "status", "-o", "json")
@@ -378,6 +379,11 @@ func TestMaskTokenShowsLittleOfShortTokens(t *testing.T) {
 		strings.Repeat("x", 80):                 "****",
 		"norkeel_" + strings.Repeat("ab12", 16): "norkeel_ab12ab12…",
 		"aether_" + strings.Repeat("0f", 32):    "aether_0f0f0f0f…",
+		// Not the minted form: a secret before the first underscore, or
+		// non-hex after it (a JWT's base64url can hold "_").
+		strings.Repeat("s", 40) + "_" + strings.Repeat("ab", 20):             "****",
+		"eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0_" + strings.Repeat("Zz-9", 10): "****",
+		"norkeel_" + strings.Repeat("é", 32):                                 "****",
 	} {
 		if got := maskToken(tok); got != want {
 			t.Errorf("maskToken(%q) = %q, want %q", tok, got, want)

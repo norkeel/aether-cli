@@ -18,7 +18,9 @@ import (
 	"github.com/norkeel/aether-cli/internal/client"
 )
 
-const testToken = "nk_test_0123456789abcdef"
+// testToken has the form the API mints (norkeel_ and 64 hex characters), so
+// auth status shows its display prefix as it would for a real token.
+const testToken = "norkeel_0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
 
 // fakeAPI is an in-memory Norkeel API with just enough behaviour for the
 // commands: one organization, its clusters, pools and network settings.
@@ -215,6 +217,8 @@ func (f *fakeAPI) serveCluster(w http.ResponseWriter, r *http.Request, c *client
 				return
 			}
 			writeJSON(w, 200, p)
+		default:
+			apiError(w, 404, "not_found", "no route "+r.Method+" "+r.URL.Path)
 		}
 	default:
 		apiError(w, 404, "not_found", "no route "+r.URL.Path)

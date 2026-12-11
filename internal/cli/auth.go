@@ -239,12 +239,15 @@ func (a *app) authStatusCmd() *cobra.Command {
 
 // maskToken shows the same non-secret prefix the Bridge lists a token by
 // ("norkeel_" and 8 more characters, as the API mints it), so the two can be
-// matched. A token not in that form, or too short for those 8 characters to
-// be a small part of it, is not shown at all.
+// matched. A token not in that form (norkeel_ or, from before the rename,
+// aether_, then hex), or too short for those 8 characters to be a small part
+// of it, is not shown at all: anything else, such as a JWT, could carry
+// secret characters before its first underscore.
 func maskToken(t string) string {
 	const shown = 8
 	brand, rest, ok := strings.Cut(t, "_")
-	if !ok || brand == "" || len(rest) < 4*shown {
+	if !ok || (brand != "norkeel" && brand != "aether") || len(rest) < 4*shown ||
+		strings.TrimLeft(rest, "0123456789abcdefABCDEF") != "" {
 		return "****"
 	}
 	return brand + "_" + rest[:shown] + "…"
