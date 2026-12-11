@@ -442,6 +442,11 @@ func TestNetworkSetSameEntriesIsNoChange(t *testing.T) {
 	if b := h.api.body("PUT", path); b != nil {
 		t.Errorf("an unchanged allowlist was sent to the API: %s", b)
 	}
+	// Broad networks already stored are not warned about again.
+	h.api.networks[c.Id].AuthorizedCidrs = []string{"128.0.0.0/1", "10.0.0.0/8", "2000::/3"}
+	if _, errOut, code := h.run("network", "set", "web", "2000::/3", "10.0.0.0/8", "128.1.2.3/1"); code != 0 || errOut != "No change.\n" {
+		t.Errorf("reordered broad set: exit %d, stderr %q", code, errOut)
+	}
 
 	// A stored list holding one network twice is not the list set sends:
 	// set writes it once.
@@ -622,6 +627,22 @@ func TestRemoveUnparsableStoredEntry(t *testing.T) {
 	if b := h.api.body("PUT", path); string(b) != string(before) {
 		t.Errorf("a refused remove sent %s", b)
 	}
+
+	// Mixed with arguments that parse, a missing entry still fails the whole
+	// command. Stored entries compare trimmed, and every copy goes.
+	h.api.networks[c.Id].AuthorizedCidrs = []string{"10.0.0.0/8", " office-vpn ", "legacy", "legacy"}
+	if _, errOut, code := h.run("network", "remove", "web", "office-vpn", "missing", "10.0.0.0/8"); code == 0 || !strings.Contains(errOut, `"missing" is neither a CIDR`) {
+		t.Fatalf("mixed: exit %d, stderr %q", code, errOut)
+	}
+	if b := h.api.body("PUT", path); string(b) != string(before) {
+		t.Errorf("a refused mixed remove sent %s", b)
+	}
+	if _, errOut, code := h.run("network", "remove", "web", "office-vpn", "legacy"); code != 0 {
+		t.Fatalf("trimmed and duplicates: exit %d, stderr %q", code, errOut)
+	}
+	if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, []string{"10.0.0.0/8"}) {
+		t.Errorf("after trimmed and duplicates: %v", got)
+	}
 }
 
 // remove of an IPv4 network in 0.0.0.0/8, which allow refuses, still drops a
@@ -648,7 +669,7 @@ func TestRemoveThisNetworkDropsStoredMapped(t *testing.T) {
 
 // A refusal never suggests a network in 0.0.0.0/8, which matches no client.
 func TestMappedRefusalNeverSuggestsThisNetwork(t *testing.T) {
-	for _, in := range []string{"::ffff:0:0/96", "::ffff:0.1.2.3/24", "::ffff:0.1.2.3/64"} {
+	for _, in := range []string{"::ffff:0:0/96", "::ffff:0.1.2.3/8", "::ffff:0.1.2.3/24", "::ffff:0.1.2.3/64"} {
 		_, err := parseCIDR(in)
 		if err == nil || strings.Contains(err.Error(), "such as") {
 			t.Errorf("parseCIDR(%q) err = %v; want a refusal without a suggestion", in, err)
@@ -663,11 +684,13 @@ func TestMappedRefusalNeverSuggestsThisNetwork(t *testing.T) {
 // with a hint about /0 and --allow-any.
 func TestUnspecifiedHostIsRefused(t *testing.T) {
 	for in, hint := range map[string]string{
-		"0.0.0.0":        "give 0.0.0.0/0 with --allow-any",
-		"0.0.0.0/32":     "give 0.0.0.0/0 with --allow-any",
-		"::ffff:0.0.0.0": "give 0.0.0.0/0 with --allow-any",
-		"::":             "give ::/0 with --allow-any",
-		" ::/128 ":       "give ::/0 with --allow-any",
+		"0.0.0.0":         "give 0.0.0.0/0 with --allow-any",
+		"0.0.0.0/32":      "give 0.0.0.0/0 with --allow-any",
+		"::ffff:0.0.0.0":  "give 0.0.0.0/0 with --allow-any",
+		"::":              "give ::/0 with --allow-any",
+		"::0":             "give ::/0 with --allow-any",
+		"0:0:0:0:0:0:0:0": "give ::/0 with --allow-any",
+		" ::/128 ":        "give ::/0 with --allow-any",
 	} {
 		if _, err := parseCIDR(in); err == nil || !strings.Contains(err.Error(), "unspecified address") || !strings.Contains(err.Error(), hint) {
 			t.Errorf("parseCIDR(%q) err = %v", in, err)
@@ -700,12 +723,12 @@ func TestBroadWarningOnlyForAcceptedAdditions(t *testing.T) {
 
 // Any network inside 0.0.0.0/8 matches no client and is refused as input.
 func TestThisNetworkInputIsRefused(t *testing.T) {
-	for _, in := range []string{"0.1.2.3", "0.0.0.0/8", "0.1.0.0/16", "::ffff:0.1.2.3"} {
+	for _, in := range []string{"0.1.2.3", "0.255.255.255", "0.0.0.0/8", "0.0.0.0/9", "0.1.0.0/16", "::ffff:0.1.2.3", "::ffff:0.255.0.0/112"} {
 		if _, err := parseCIDR(in); err == nil || !strings.Contains(err.Error(), "0.0.0.0/8") {
 			t.Errorf("parseCIDR(%q) err = %v", in, err)
 		}
 	}
-	for _, in := range []string{"0.0.0.0/7", "1.2.3.4"} {
+	for _, in := range []string{"0.0.0.0/7", "1.0.0.0", "1.2.3.4"} {
 		if _, err := parseCIDR(in); err != nil {
 			t.Errorf("parseCIDR(%q) err = %v", in, err)
 		}
@@ -767,6 +790,7 @@ func TestCovers(t *testing.T) {
 		{ps("0.0.0.0/1", "128.0.0.0/2", "192.0.0.0/3", "224.0.0.0/3"), true},
 		{ps("0.0.0.0/1", "128.0.0.0/2", "192.0.0.0/3"), false},
 		{ps("0.0.0.0/1", "::/1", "8000::/1"), false},
+		{ps("0.0.0.0/1", "0.0.0.0/2", "128.0.0.0/1", "128.0.0.0/1"), true},
 		{ps("10.0.0.0/8"), false},
 	} {
 		if got := covers(tc.in, allIPv4); got != tc.want {
@@ -785,6 +809,12 @@ func TestIPv4CompatibleIsRefused(t *testing.T) {
 		"::10.0.0.1":     "such as 10.0.0.1/32",
 		"::10.0.0.0/120": "such as 10.0.0.0/24",
 		"::0.1.2.3":      "",
+		// The hint is never broader than /8 nor in 0.0.0.0/8.
+		"::10.0.0.0/100":     "",
+		"::/96":              "",
+		"::0.1.0.0/112":      "",
+		"::203.0.113.0/104":  "such as 203.0.0.0/8",
+		"::203.0.113.77/128": "such as 203.0.113.77/32",
 	} {
 		_, err := parseCIDR(in)
 		if err == nil || !strings.Contains(err.Error(), "IPv4-compatible") || hint != "" && !strings.HasSuffix(err.Error(), hint) || hint == "" && strings.Contains(err.Error(), "such as") {
@@ -793,6 +823,16 @@ func TestIPv4CompatibleIsRefused(t *testing.T) {
 	}
 	if got, err := parseCIDR("::1"); err != nil || got != "::1/128" {
 		t.Errorf("::1 = %q, %v", got, err)
+	}
+	if got, err := parseCIDR("::/95"); err != nil || got != "::/95" {
+		t.Errorf("::/95 = %q, %v", got, err)
+	}
+	// A single IPv4-compatible address and a range of them are named apart.
+	if _, err := parseCIDR("::10.0.0.1"); err == nil || !strings.Contains(err.Error(), "is an IPv4-compatible IPv6 address") {
+		t.Errorf("::10.0.0.1 err = %v", err)
+	}
+	if _, err := parseCIDR("::10.0.0.0/120"); err == nil || !strings.Contains(err.Error(), "lies in ::/96, the IPv4-compatible range") {
+		t.Errorf("::10.0.0.0/120 err = %v", err)
 	}
 }
 

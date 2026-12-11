@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -233,9 +235,13 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func apiError(w http.ResponseWriter, status int, code, msg string) {
+func apiError(w http.ResponseWriter, status int, code, msg string, details ...client.ValidationError) {
 	w.Header().Set("X-Request-ID", "req-123")
-	writeJSON(w, status, map[string]any{"error": map[string]any{"code": code, "message": msg}})
+	e := map[string]any{"code": code, "message": msg}
+	if details != nil {
+		e["details"] = details
+	}
+	writeJSON(w, status, map[string]any{"error": e})
 }
 
 func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
@@ -360,6 +366,19 @@ func (f *fakeAPI) serveCluster(w http.ResponseWriter, r *http.Request, c *client
 	case len(rest) == 1 && rest[0] == "network" && r.Method == http.MethodPut:
 		var req client.UpsertClusterNetworkRequest
 		_ = json.Unmarshal(body, &req)
+		// The API checks every entry with net.ParseCIDR and refuses the
+		// whole write on one that fails (aether-api internal/model
+		// cluster_network.go), so a bare address or a legacy entry is refused.
+		var invalid []client.ValidationError
+		for i, cidr := range req.AuthorizedCidrs {
+			if _, _, err := net.ParseCIDR(cidr); err != nil {
+				invalid = append(invalid, client.ValidationError{Field: "authorized_cidrs", Code: "invalid_cidr", Message: fmt.Sprintf("Invalid CIDR at index %d: %s", i, cidr)})
+			}
+		}
+		if invalid != nil {
+			apiError(w, 422, "validation_error", "Request validation failed", invalid...)
+			return
+		}
 		n := f.networks[c.Id]
 		n.AuthorizedCidrs, n.ApiServerRateLimit = req.AuthorizedCidrs, req.ApiServerRateLimit
 		writeJSON(w, 200, n)

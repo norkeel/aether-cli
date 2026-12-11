@@ -68,17 +68,17 @@ func TestNetworkNoChangeSkipsWrite(t *testing.T) {
 		t.Errorf("an unchanged list was written: %s", b)
 	}
 
-	if _, errOut, code := h.run("network", "deny", "web", "10.9.9.9/8"); code != 0 {
+	// The API refuses a write that keeps an entry it cannot parse, naming
+	// it; removing that entry by its listed text, beside the unmasked one,
+	// is what gets the cluster unstuck.
+	if _, errOut, code := h.run("network", "deny", "web", "10.9.9.9/8"); code == 0 || !strings.Contains(errOut, "legacy-entry") {
+		t.Fatalf("deny keeping legacy-entry: exit %d, stderr %q", code, errOut)
+	}
+	if got := h.api.network(c.Id).AuthorizedCidrs; len(got) != 2 {
+		t.Fatalf("a refused write changed the list: %v", got)
+	}
+	if _, errOut, code := h.run("network", "deny", "web", "10.9.9.9/8", "legacy-entry", "--allow-any"); code != 0 {
 		t.Fatalf("deny alias: exit %d: %s", code, errOut)
-	}
-	if got := strings.Join(h.api.network(c.Id).AuthorizedCidrs, ","); got != "legacy-entry" {
-		t.Errorf("after remove: %s", got)
-	}
-
-	// Removing the last entry with --allow-any opens the API.
-	h.api.networks[c.Id].AuthorizedCidrs = []string{"192.0.2.1/32"}
-	if _, errOut, code := h.run("network", "remove", "web", "192.0.2.1", "--allow-any"); code != 0 {
-		t.Fatalf("remove last --allow-any: exit %d: %s", code, errOut)
 	}
 	if got := h.api.network(c.Id).AuthorizedCidrs; len(got) != 0 {
 		t.Errorf("after remove --allow-any: %v", got)
@@ -352,6 +352,14 @@ func TestOpensToAll(t *testing.T) {
 		{"the other family's /0 is new", []string{"0.0.0.0/0"}, []string{"0.0.0.0/0", "::/0"}, "adds ::/0, which opens the API to every IPv6 address"},
 		{"unparsable entries are no /0", []string{"legacy-entry"}, []string{"legacy-entry", "0.0.0.0/0"}, "adds 0.0.0.0/0, which opens the API to every IPv4 address"},
 		{"an unparsable entry alone", []string{"10.0.0.0/8"}, []string{"legacy-entry"}, ""},
+		{"IPv4 halves", []string{"10.0.0.0/8"}, []string{"0.0.0.0/1", "128.0.0.0/1"}, "adds networks that together cover every IPv4 address a client connects from (0.0.0.0/0), which opens the API to all of them"},
+		{"both families", []string{"10.0.0.0/8"}, []string{"::/0", "0.0.0.0/1", "128.0.0.0/1"}, "adds networks that together cover every IPv4 address a client connects from (0.0.0.0/0), which opens the API to all of them, and adds ::/0, which opens the API to every IPv6 address"},
+		{"halves already stored", []string{"0.0.0.0/1", "128.0.0.0/1"}, []string{"0.0.0.0/1", "128.0.0.0/1", "::/1"}, ""},
+		{"a stored /0 covers the halves", []string{"0.0.0.0/0"}, []string{"0.0.0.0/1", "128.0.0.0/1"}, ""},
+		{"dropping a half narrows", []string{"0.0.0.0/1", "128.0.0.0/1"}, []string{"0.0.0.0/1"}, ""},
+		{"all but 0.0.0.0/8 already stored", []string{"1.0.0.0/8", "2.0.0.0/7", "4.0.0.0/6", "8.0.0.0/5", "16.0.0.0/4", "32.0.0.0/3", "64.0.0.0/2", "128.0.0.0/1"}, []string{"0.0.0.0/0"}, ""},
+		{"all IPv6 but the mapped range", []string{"10.0.0.0/8"}, allIPv6But("::ffff:0:0/96"), "adds networks that together cover every IPv6 address a client connects from (::/0), which opens the API to all of them"},
+		{"all IPv6 but one more /96", []string{"10.0.0.0/8"}, allIPv6But("::fffe:0:0/96"), ""},
 	} {
 		if got := opensToAll(tc.cur, tc.next); got != tc.want {
 			t.Errorf("%s: opensToAll(%q, %q) = %q, want %q", tc.name, tc.cur, tc.next, got, tc.want)
@@ -424,5 +432,53 @@ func TestBroadIPv4WarningText(t *testing.T) {
 	}
 	if _, errOut, code := h.run("network", "remove", "web", "0.0.0.0/7", "200.0.0.0/6", "--allow-any"); code != 0 || strings.Contains(errOut, "Warning") {
 		t.Errorf("remove: exit %d, stderr %q", code, errOut)
+	}
+}
+
+// allIPv6But lists the networks that together cover every IPv6 address but
+// the prefix hole: the sibling of each prefix on the way from ::/0 down to it.
+func allIPv6But(hole string) []string {
+	h := netip.MustParsePrefix(hole)
+	var out []string
+	for t := allIPv6; t.Bits() < h.Bits(); {
+		in, sibling := halves(t)
+		if !in.Contains(h.Addr()) {
+			in, sibling = sibling, in
+		}
+		out, t = append(out, sibling.String()), in
+	}
+	return out
+}
+
+func TestHalves(t *testing.T) {
+	for in, want := range map[string]string{
+		"0.0.0.0/0":      "0.0.0.0/1 128.0.0.0/1",
+		"10.0.0.0/8":     "10.0.0.0/9 10.128.0.0/9",
+		"10.0.0.0/31":    "10.0.0.0/32 10.0.0.1/32",
+		"::/0":           "::/1 8000::/1",
+		"2001:db8::/127": "2001:db8::/128 2001:db8::1/128",
+	} {
+		lo, hi := halves(netip.MustParsePrefix(in))
+		if got := lo.String() + " " + hi.String(); got != want {
+			t.Errorf("halves(%s) = %s, want %s", in, got, want)
+		}
+	}
+}
+
+// covers splits down to single addresses, across byte boundaries.
+func TestCoversHosts(t *testing.T) {
+	var hosts []netip.Prefix
+	for i := range 256 {
+		hosts = append(hosts, netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 0, byte(i)}), 32))
+	}
+	net24 := netip.MustParsePrefix("10.0.0.0/24")
+	if !covers(hosts, net24) {
+		t.Error("256 hosts do not cover their /24")
+	}
+	if covers(slices.Delete(slices.Clone(hosts), 77, 78), net24) {
+		t.Error("255 hosts cover a /24")
+	}
+	if !covers(prefixes([]string{"::", "::1"}), netip.MustParsePrefix("::/127")) {
+		t.Error("two /128s do not cover their /127")
 	}
 }
