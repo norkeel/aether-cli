@@ -599,3 +599,92 @@ func TestBroadIPv6NetworkWarns(t *testing.T) {
 		t.Fatalf("exit %d, stderr %q", code, errOut)
 	}
 }
+
+// An entry the API stored that does not parse can be removed by the name show
+// lists; an unparsable argument that names no entry is still an error.
+func TestRemoveUnparsableStoredEntry(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.networks[c.Id].AuthorizedCidrs = []string{"10.0.0.0/8", "office-vpn", "192.0.2.0/24"}
+	if _, errOut, code := h.run("network", "remove", "web", "office-vpn", "192.0.2.0/24"); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, []string{"10.0.0.0/8"}) {
+		t.Errorf("stored %v", got)
+	}
+	path := "/clusters/" + c.Id.String() + "/network"
+	before := h.api.body("PUT", path)
+	_, errOut, code := h.run("network", "remove", "web", "not-there")
+	if code == 0 || !strings.Contains(errOut, `"not-there" is neither a CIDR, an IP address nor an entry`) {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	if b := h.api.body("PUT", path); string(b) != string(before) {
+		t.Errorf("a refused remove sent %s", b)
+	}
+}
+
+// A refusal never suggests a network in 0.0.0.0/8, which matches no client.
+func TestMappedRefusalNeverSuggestsThisNetwork(t *testing.T) {
+	for _, in := range []string{"::ffff:0:0/96", "::ffff:0.1.2.3/24", "::ffff:0.1.2.3/64"} {
+		_, err := parseCIDR(in)
+		if err == nil || strings.Contains(err.Error(), "such as") {
+			t.Errorf("parseCIDR(%q) err = %v; want a refusal without a suggestion", in, err)
+		}
+	}
+	if _, err := parseCIDR("::ffff:1.2.3.4/24"); err == nil || !strings.HasSuffix(err.Error(), "such as 1.2.3.0/24") {
+		t.Errorf("1.2.3.4/24 err = %v", err)
+	}
+}
+
+// The unspecified address as a single host matches no client: it is refused
+// with a hint about /0 and --allow-any.
+func TestUnspecifiedHostIsRefused(t *testing.T) {
+	for in, hint := range map[string]string{
+		"0.0.0.0":        "give 0.0.0.0/0 with --allow-any",
+		"0.0.0.0/32":     "give 0.0.0.0/0 with --allow-any",
+		"::ffff:0.0.0.0": "give 0.0.0.0/0 with --allow-any",
+		"::":             "give ::/0 with --allow-any",
+		" ::/128 ":       "give ::/0 with --allow-any",
+	} {
+		if _, err := parseCIDR(in); err == nil || !strings.Contains(err.Error(), "unspecified address") || !strings.Contains(err.Error(), hint) {
+			t.Errorf("parseCIDR(%q) err = %v", in, err)
+		}
+	}
+	if got, err := parseCIDR("0.0.0.0/0"); err != nil || got != "0.0.0.0/0" {
+		t.Errorf("0.0.0.0/0 = %q, %v", got, err)
+	}
+}
+
+// The broad-network warning comes only once the cluster is found and the /0
+// guard has passed, and only for networks the change adds.
+func TestBroadWarningOnlyForAcceptedAdditions(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	if _, errOut, code := h.run("network", "allow", "nosuch", "128.0.0.0/1"); code == 0 || strings.Contains(errOut, "Warning:") {
+		t.Errorf("unknown cluster: exit %d, stderr %q", code, errOut)
+	}
+	h.api.networks[c.Id].AuthorizedCidrs = []string{"10.0.0.0/8"}
+	if _, errOut, code := h.run("network", "allow", "web", "128.0.0.0/1", "0.0.0.0/0"); code == 0 || strings.Contains(errOut, "Warning:") {
+		t.Errorf("refused /0: exit %d, stderr %q", code, errOut)
+	}
+	if _, errOut, code := h.run("network", "allow", "web", "128.0.0.0/1"); code != 0 || !strings.Contains(errOut, "Warning: 128.0.0.0/1") {
+		t.Fatalf("allow: exit %d, stderr %q", code, errOut)
+	}
+	if _, errOut, code := h.run("network", "allow", "web", "192.0.2.0/24"); code != 0 || strings.Contains(errOut, "Warning:") {
+		t.Errorf("an entry already stored warned again: exit %d, stderr %q", code, errOut)
+	}
+}
+
+// Any network inside 0.0.0.0/8 matches no client and is refused as input.
+func TestThisNetworkInputIsRefused(t *testing.T) {
+	for _, in := range []string{"0.1.2.3", "0.0.0.0/8", "0.1.0.0/16", "::ffff:0.1.2.3"} {
+		if _, err := parseCIDR(in); err == nil || !strings.Contains(err.Error(), "0.0.0.0/8") {
+			t.Errorf("parseCIDR(%q) err = %v", in, err)
+		}
+	}
+	for _, in := range []string{"0.0.0.0/7", "1.2.3.4"} {
+		if _, err := parseCIDR(in); err != nil {
+			t.Errorf("parseCIDR(%q) err = %v", in, err)
+		}
+	}
+}

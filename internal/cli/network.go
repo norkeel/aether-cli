@@ -26,7 +26,9 @@ IPv6 form (::ffff:10.0.0.1, ::ffff:10.0.0.0/120) as the IPv4 network it
 spells (10.0.0.1/32, 10.0.0.0/24), and refuse a mapped prefix of /96 or
 shorter. remove takes an entry as  show  lists it: removing 10.0.0.1 also
 drops a stored ::ffff:10.0.0.1, while removing ::ffff:10.0.0.1 drops only
-that entry.
+that entry; an entry stored in a form that is no CIDR is removed by its exact
+text. 0.0.0.0, :: and any network inside 0.0.0.0/8 are refused: they match
+no client.
 
 allow and set refuse 0.0.0.0/0 and ::/0 without --allow-any, as they open
 the API to every IPv4 or IPv6 address, and warn about any other IPv4 network
@@ -53,31 +55,39 @@ func normalizeCIDRs(in []string) ([]string, error) {
 	return out, nil
 }
 
-// networkArgs normalizes the networks given to allow or set, and warns about
-// each one broadNetwork flags: it admits a large share of the internet, which
-// is rarely meant (::ffff:203.0.113.7/97 reads as 128.0.0.0/1). A /0 gets no
-// warning: updateNetwork refuses one that opens the API further without
-// --allow-any, and lets one through silently when the cluster already admits
-// it (stored, or an empty list) or --allow-any is given.
-func (a *app) networkArgs(in []string) ([]string, error) {
-	out, err := normalizeCIDRs(in)
-	if err != nil {
-		return nil, err
-	}
-	for _, c := range out {
-		// normalizeCIDRs returns canonical prefixes only.
-		if p := netip.MustParsePrefix(c); p.Bits() > 0 && broadNetwork(p) {
-			fmt.Fprintf(a.errOut, "Warning: %s admits 1/%d of all %s addresses.\n", c, 1<<p.Bits(), family(p))
+// added returns the networks next holds that cur does not, compared as
+// canonicalCIDR compares them. Entries that do not parse are left out.
+func added(cur, next []string) []netip.Prefix {
+	var out []netip.Prefix
+	for _, c := range next {
+		k := canonicalCIDR(c)
+		if slices.ContainsFunc(cur, func(x string) bool { return canonicalCIDR(x) == k }) {
+			continue
+		}
+		if p, err := parsePrefix(k); err == nil {
+			out = append(out, p)
 		}
 	}
-	return out, nil
+	return out
 }
 
-// opensToAll says how next would open the API to every address that cur does
-// not already admit: by being empty where cur is not, or by holding a /0
-// (0.0.0.0/0 or ::/0) that cur lacks. It returns "" when next opens nothing
-// new. updateNetwork refuses such a change without --allow-any.
-func opensToAll(cur, next []string) string {
+// warnBroad warns about each network the change adds that broadNetwork flags:
+// it admits a large share of the internet, which is rarely meant
+// (::ffff:203.0.113.7/97 reads as 128.0.0.0/1). A /0 gets no warning:
+// opensToAll guards it instead.
+func (a *app) warnBroad(add []netip.Prefix) {
+	for _, p := range add {
+		if p.Bits() > 0 && broadNetwork(p) {
+			fmt.Fprintf(a.errOut, "Warning: %s admits 1/%d of all %s addresses.\n", p, 1<<p.Bits(), family(p))
+		}
+	}
+}
+
+// opensToAll says how the change would open the API to every address that
+// cur does not already admit: by leaving next empty where cur is not, or by
+// adding a /0 (0.0.0.0/0 or ::/0). It returns "" when nothing new opens.
+// updateNetwork refuses such a change without --allow-any.
+func opensToAll(cur, next []string, add []netip.Prefix) string {
 	if len(cur) == 0 {
 		// An empty list already admits every address: next can only narrow it.
 		return ""
@@ -85,11 +95,9 @@ func opensToAll(cur, next []string) string {
 	if len(next) == 0 {
 		return "leaves no authorized networks, which opens the API to every address"
 	}
-	for _, c := range next {
-		k := canonicalCIDR(c)
-		if p, err := netip.ParsePrefix(k); err == nil && p.Bits() == 0 &&
-			!slices.ContainsFunc(cur, func(x string) bool { return canonicalCIDR(x) == k }) {
-			return fmt.Sprintf("adds %s, which opens the API to every %s address", k, family(p))
+	for _, p := range add {
+		if p.Bits() == 0 {
+			return fmt.Sprintf("adds %s, which opens the API to every %s address", p, family(p))
 		}
 	}
 	return ""
@@ -144,23 +152,48 @@ func parseCIDR(s string) (string, error) {
 		if p.Bits() <= 96 {
 			msg := fmt.Sprintf("%q is an IPv4-mapped address with a /%d prefix, which as IPv6 is the network %s, not an IPv4 network; give the IPv4 network instead", strings.TrimSpace(s), p.Bits(), p.Masked())
 			// Suggest the network the IPv4 length names, or the bare address
-			// for a longer one, but never a network broadNetwork flags.
+			// for a longer one, but never one the CLI would itself warn
+			// about or refuse.
 			example := netip.PrefixFrom(ip.Unmap(), min(p.Bits(), 32)).Masked()
-			switch {
-			case p.Bits() > 32:
-				return "", fmt.Errorf("%s, such as %s", msg, ip.Unmap())
-			case broadNetwork(example):
+			if p.Bits() > 32 {
+				example = netip.PrefixFrom(ip.Unmap(), 32)
+			}
+			if broadNetwork(example) || matchesNoClient(example) {
 				return "", errors.New(msg)
+			}
+			if p.Bits() > 32 {
+				return "", fmt.Errorf("%s, such as %s", msg, example.Addr())
 			}
 			return "", fmt.Errorf("%s, such as %s", msg, example)
 		}
 		p = netip.PrefixFrom(ip.Unmap(), p.Bits()-96)
 	}
-	return p.Masked().String(), nil
+	p = p.Masked()
+	switch {
+	case p.Addr().IsUnspecified() && p.IsSingleIP():
+		// Someone who typed 0.0.0.0 or :: most likely meant every address.
+		return "", fmt.Errorf("%q is the unspecified address, which matches no client; to admit every %s address give %s with --allow-any", strings.TrimSpace(s), family(p), netip.PrefixFrom(p.Addr(), 0))
+	case matchesNoClient(p):
+		return "", fmt.Errorf("%q lies in 0.0.0.0/8, which no client connects from, so it would admit no one", strings.TrimSpace(s))
+	}
+	return p.String(), nil
+}
+
+// thisNetwork is 0.0.0.0/8 (RFC 1122 "this network"): no client connects from
+// it.
+var thisNetwork = netip.MustParsePrefix("0.0.0.0/8")
+
+// matchesNoClient reports whether every address of p is one no client
+// connects from: a network inside 0.0.0.0/8, or ::/128.
+func matchesNoClient(p netip.Prefix) bool {
+	if p.Addr().Is4() {
+		return p.Bits() >= thisNetwork.Bits() && thisNetwork.Contains(p.Addr())
+	}
+	return p.Addr().IsUnspecified() && p.IsSingleIP()
 }
 
 // canonicalCIDR is the key an entry the API already stores compares by: its
-// masked form, or s itself when it does not parse. It does not unmap, unlike
+// masked form, or s itself, trimmed, when it does not parse. It does not unmap, unlike
 // parseCIDR: a stored ::ffff:10.0.0.1/128 matches no client, so it is not the
 // same network as 10.0.0.1/32, and allow or set of the IPv4 form must still
 // write it.
@@ -168,7 +201,7 @@ func canonicalCIDR(s string) string {
 	if p, err := parsePrefix(s); err == nil {
 		return p.Masked().String()
 	}
-	return s
+	return strings.TrimSpace(s)
 }
 
 // sameCIDRSet reports whether two allowlists hold the same networks, in any
@@ -205,7 +238,7 @@ func networkFields(n client.ClusterNetwork) [][2]string {
 
 // updateNetwork reads the cluster's network settings, lets edit change the
 // CIDR list, and writes the result back with the rate limit untouched.
-func (a *app) updateNetwork(cmd *cobra.Command, ref string, allowAny bool, edit func([]string) []string) error {
+func (a *app) updateNetwork(cmd *cobra.Command, ref string, allowAny bool, edit func([]string) ([]string, error)) error {
 	ctx := cmd.Context()
 	t, err := a.resolveCluster(ctx, ref)
 	if err != nil {
@@ -217,10 +250,15 @@ func (a *app) updateNetwork(cmd *cobra.Command, ref string, allowAny bool, edit 
 		return err
 	}
 	cur := r.JSON200
-	next := edit(slices.Clone(cur.AuthorizedCidrs))
-	if why := opensToAll(cur.AuthorizedCidrs, next); why != "" && !allowAny {
+	next, err := edit(slices.Clone(cur.AuthorizedCidrs))
+	if err != nil {
+		return err
+	}
+	add := added(cur.AuthorizedCidrs, next)
+	if why := opensToAll(cur.AuthorizedCidrs, next, add); why != "" && !allowAny {
 		return fmt.Errorf("this change to cluster %s %s; pass --allow-any if that is what you want", cl.Name, why)
 	}
+	a.warnBroad(add)
 	if sameCIDRSet(next, cur.AuthorizedCidrs) {
 		fmt.Fprintln(a.errOut, "No change.")
 		return a.printNetwork(*cur)
@@ -263,17 +301,17 @@ func (a *app) networkAllowCmd() *cobra.Command {
 accepts every address today, this restricts it to the networks given.`,
 		Args: cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			add, err := a.networkArgs(args[1:])
+			add, err := normalizeCIDRs(args[1:])
 			if err != nil {
 				return err
 			}
-			return a.updateNetwork(cmd, args[0], allowAny, func(cur []string) []string {
+			return a.updateNetwork(cmd, args[0], allowAny, func(cur []string) ([]string, error) {
 				for _, c := range add {
 					if !slices.ContainsFunc(cur, func(x string) bool { return canonicalCIDR(x) == c }) {
 						cur = append(cur, c)
 					}
 				}
-				return cur
+				return cur, nil
 			})
 		},
 	}
@@ -291,15 +329,22 @@ func (a *app) networkRemoveCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			// Entries are taken as stored, not unmapped: removing the mapped
 			// spelling of a dead entry must not also take the working IPv4
-			// entry with it.
-			var drop []string
+			// entry with it. An argument that does not parse names a stored
+			// entry that does not either, exactly as  show  lists it.
+			var drop, raw []string
 			for _, s := range args[1:] {
+				k := canonicalCIDR(s)
 				if _, err := parsePrefix(s); err != nil {
-					return err
+					raw = append(raw, k)
 				}
-				drop = append(drop, canonicalCIDR(s))
+				drop = append(drop, k)
 			}
-			return a.updateNetwork(cmd, args[0], allowAny, func(cur []string) []string {
+			return a.updateNetwork(cmd, args[0], allowAny, func(cur []string) ([]string, error) {
+				for _, k := range raw {
+					if !slices.ContainsFunc(cur, func(c string) bool { return canonicalCIDR(c) == k }) {
+						return nil, fmt.Errorf("%q is neither a CIDR, an IP address nor an entry of the cluster's authorized networks", k)
+					}
+				}
 				return slices.DeleteFunc(cur, func(c string) bool {
 					if slices.Contains(drop, canonicalCIDR(c)) {
 						return true
@@ -307,7 +352,7 @@ func (a *app) networkRemoveCmd() *cobra.Command {
 					// Removing 10.0.0.1 also drops a dead ::ffff:10.0.0.1.
 					k, err := parseCIDR(c)
 					return err == nil && slices.Contains(drop, k)
-				})
+				}), nil
 			})
 		},
 	}
@@ -325,14 +370,14 @@ networks and --allow-any, the API accepts every address. 0.0.0.0/0 and ::/0
 need --allow-any too.`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			set, err := a.networkArgs(args[1:])
+			set, err := normalizeCIDRs(args[1:])
 			if err != nil {
 				return err
 			}
 			if len(set) == 0 && !allowAny {
 				return fmt.Errorf("give at least one network, or --allow-any to accept every address")
 			}
-			return a.updateNetwork(cmd, args[0], allowAny, func([]string) []string { return set })
+			return a.updateNetwork(cmd, args[0], allowAny, func([]string) ([]string, error) { return set, nil })
 		},
 	}
 	cmd.Flags().BoolVar(&allowAny, "allow-any", false, "allow no networks, 0.0.0.0/0 or ::/0, which open the API to every address")
