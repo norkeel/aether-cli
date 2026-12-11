@@ -24,9 +24,13 @@ A bare address is taken as a single host (/32 or /128). The API matches
 IPv4 clients against IPv4 networks, so allow and set read an IPv4-mapped
 IPv6 form (::ffff:10.0.0.1, ::ffff:10.0.0.0/120) as the IPv4 network it
 spells (10.0.0.1/32, 10.0.0.0/24), and refuse a mapped prefix of /96 or
-shorter. Both warn about an IPv4 network shorter than /8. remove takes an
-entry as  show  lists it: removing 10.0.0.1 also drops a stored
-::ffff:10.0.0.1, while removing ::ffff:10.0.0.1 drops only that entry.`,
+shorter. remove takes an entry as  show  lists it: removing 10.0.0.1 also
+drops a stored ::ffff:10.0.0.1, while removing ::ffff:10.0.0.1 drops only
+that entry.
+
+allow and set refuse 0.0.0.0/0 and ::/0 without --allow-any, as they open
+the API to every IPv4 or IPv6 address, and warn about any other IPv4 network
+shorter than /8 or IPv6 network shorter than /16.`,
 	}
 	cmd.AddCommand(a.networkShowCmd(), a.networkAllowCmd(), a.networkRemoveCmd(), a.networkSetCmd())
 	return cmd
@@ -50,9 +54,11 @@ func normalizeCIDRs(in []string) ([]string, error) {
 }
 
 // networkArgs normalizes the networks given to allow or set, and warns about
-// each one that broadIPv4 flags: such a network admits a large share of the
-// IPv4 internet, which is rarely meant (::ffff:203.0.113.7/97 reads as
-// 128.0.0.0/1).
+// each one broadNetwork flags: it admits a large share of the internet, which
+// is rarely meant (::ffff:203.0.113.7/97 reads as 128.0.0.0/1). A /0 gets no
+// warning: updateNetwork refuses one that opens the API further without
+// --allow-any, and lets one through silently when the cluster already admits
+// it (stored, or an empty list) or --allow-any is given.
 func (a *app) networkArgs(in []string) ([]string, error) {
 	out, err := normalizeCIDRs(in)
 	if err != nil {
@@ -60,20 +66,50 @@ func (a *app) networkArgs(in []string) ([]string, error) {
 	}
 	for _, c := range out {
 		// normalizeCIDRs returns canonical prefixes only.
-		if p := netip.MustParsePrefix(c); broadIPv4(p) {
-			share := "every IPv4 address"
-			if p.Bits() > 0 {
-				share = fmt.Sprintf("1/%d of all IPv4 addresses", 1<<p.Bits())
-			}
-			fmt.Fprintf(a.errOut, "Warning: %s admits %s.\n", c, share)
+		if p := netip.MustParsePrefix(c); p.Bits() > 0 && broadNetwork(p) {
+			fmt.Fprintf(a.errOut, "Warning: %s admits 1/%d of all %s addresses.\n", c, 1<<p.Bits(), family(p))
 		}
 	}
 	return out, nil
 }
 
-// broadIPv4 reports whether p is an IPv4 network shorter than /8: one the CLI
-// warns about, and never suggests.
-func broadIPv4(p netip.Prefix) bool { return p.Addr().Is4() && p.Bits() < 8 }
+// opensToAll says how next would open the API to every address that cur does
+// not already admit: by being empty where cur is not, or by holding a /0
+// (0.0.0.0/0 or ::/0) that cur lacks. It returns "" when next opens nothing
+// new. updateNetwork refuses such a change without --allow-any.
+func opensToAll(cur, next []string) string {
+	if len(cur) == 0 {
+		// An empty list already admits every address: next can only narrow it.
+		return ""
+	}
+	if len(next) == 0 {
+		return "leaves no authorized networks, which opens the API to every address"
+	}
+	for _, c := range next {
+		k := canonicalCIDR(c)
+		if p, err := netip.ParsePrefix(k); err == nil && p.Bits() == 0 &&
+			!slices.ContainsFunc(cur, func(x string) bool { return canonicalCIDR(x) == k }) {
+			return fmt.Sprintf("adds %s, which opens the API to every %s address", k, family(p))
+		}
+	}
+	return ""
+}
+
+// broadNetwork reports whether p is an IPv4 network shorter than /8 or an
+// IPv6 one shorter than /16: one the CLI warns about, and never suggests.
+func broadNetwork(p netip.Prefix) bool {
+	if p.Addr().Is4() {
+		return p.Bits() < 8
+	}
+	return p.Bits() < 16
+}
+
+func family(p netip.Prefix) string {
+	if p.Addr().Is4() {
+		return "IPv4"
+	}
+	return "IPv6"
+}
 
 // parsePrefix parses s as a prefix, or a bare address as a single host (/32
 // or /128), without changing the address family.
@@ -108,12 +144,12 @@ func parseCIDR(s string) (string, error) {
 		if p.Bits() <= 96 {
 			msg := fmt.Sprintf("%q is an IPv4-mapped address with a /%d prefix, which as IPv6 is the network %s, not an IPv4 network; give the IPv4 network instead", strings.TrimSpace(s), p.Bits(), p.Masked())
 			// Suggest the network the IPv4 length names, or the bare address
-			// for a longer one, but never a network broadIPv4 flags.
+			// for a longer one, but never a network broadNetwork flags.
 			example := netip.PrefixFrom(ip.Unmap(), min(p.Bits(), 32)).Masked()
 			switch {
 			case p.Bits() > 32:
 				return "", fmt.Errorf("%s, such as %s", msg, ip.Unmap())
-			case broadIPv4(example):
+			case broadNetwork(example):
 				return "", errors.New(msg)
 			}
 			return "", fmt.Errorf("%s, such as %s", msg, example)
@@ -182,8 +218,8 @@ func (a *app) updateNetwork(cmd *cobra.Command, ref string, allowAny bool, edit 
 	}
 	cur := r.JSON200
 	next := edit(slices.Clone(cur.AuthorizedCidrs))
-	if len(next) == 0 && len(cur.AuthorizedCidrs) > 0 && !allowAny {
-		return fmt.Errorf("this would leave cluster %s with no authorized networks, which opens its API to every address; pass --allow-any if that is what you want", cl.Name)
+	if why := opensToAll(cur.AuthorizedCidrs, next); why != "" && !allowAny {
+		return fmt.Errorf("this change to cluster %s %s; pass --allow-any if that is what you want", cl.Name, why)
 	}
 	if sameCIDRSet(next, cur.AuthorizedCidrs) {
 		fmt.Fprintln(a.errOut, "No change.")
@@ -219,7 +255,8 @@ func (a *app) networkShowCmd() *cobra.Command {
 }
 
 func (a *app) networkAllowCmd() *cobra.Command {
-	return &cobra.Command{
+	var allowAny bool
+	cmd := &cobra.Command{
 		Use:   "allow <cluster> <cidr>...",
 		Short: "Add networks to a cluster's authorized networks",
 		Long: `Add networks to a cluster's authorized networks. On a cluster that
@@ -230,7 +267,7 @@ accepts every address today, this restricts it to the networks given.`,
 			if err != nil {
 				return err
 			}
-			return a.updateNetwork(cmd, args[0], false, func(cur []string) []string {
+			return a.updateNetwork(cmd, args[0], allowAny, func(cur []string) []string {
 				for _, c := range add {
 					if !slices.ContainsFunc(cur, func(x string) bool { return canonicalCIDR(x) == c }) {
 						cur = append(cur, c)
@@ -240,6 +277,8 @@ accepts every address today, this restricts it to the networks given.`,
 			})
 		},
 	}
+	cmd.Flags().BoolVar(&allowAny, "allow-any", false, "allow 0.0.0.0/0 or ::/0, which opens the API to every IPv4 or IPv6 address")
+	return cmd
 }
 
 func (a *app) networkRemoveCmd() *cobra.Command {
@@ -282,7 +321,8 @@ func (a *app) networkSetCmd() *cobra.Command {
 		Use:   "set <cluster> [cidr...]",
 		Short: "Replace a cluster's authorized networks",
 		Long: `Replace a cluster's authorized networks with the list given. With no
-networks and --allow-any, the API accepts every address.`,
+networks and --allow-any, the API accepts every address. 0.0.0.0/0 and ::/0
+need --allow-any too.`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			set, err := a.networkArgs(args[1:])
@@ -295,6 +335,6 @@ networks and --allow-any, the API accepts every address.`,
 			return a.updateNetwork(cmd, args[0], allowAny, func([]string) []string { return set })
 		},
 	}
-	cmd.Flags().BoolVar(&allowAny, "allow-any", false, "with no networks: accept every address")
+	cmd.Flags().BoolVar(&allowAny, "allow-any", false, "allow no networks, 0.0.0.0/0 or ::/0, which open the API to every address")
 	return cmd
 }

@@ -540,10 +540,62 @@ func TestBroadIPv4NetworkWarns(t *testing.T) {
 	if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Contains(got, "128.0.0.0/1") {
 		t.Errorf("stored %v", got)
 	}
-	if _, errOut, code := h.run("network", "set", "web", "0.0.0.0/0"); code != 0 || !strings.Contains(errOut, "Warning: 0.0.0.0/0 admits every IPv4 address.") {
+	if _, errOut, code := h.run("network", "set", "web", "0.0.0.0/0", "--allow-any"); code != 0 || strings.Contains(errOut, "Warning:") {
 		t.Errorf("set 0.0.0.0/0: exit %d, stderr %q", code, errOut)
 	}
 	if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, []string{"0.0.0.0/0"}) {
 		t.Errorf("after set: stored %v", got)
+	}
+}
+
+// 0.0.0.0/0 and ::/0 open the API to a whole address family, like an empty
+// list, so allow and set refuse them without --allow-any and send nothing.
+func TestSlashZeroNeedsAllowAny(t *testing.T) {
+	for _, args := range [][]string{
+		{"network", "allow", "web", "0.0.0.0/0"},
+		{"network", "allow", "web", "192.0.2.0/24", "::/0"},
+		{"network", "set", "web", "10.0.0.0/8", "0.0.0.0/0"},
+	} {
+		h := newHarness(t).signedIn()
+		c := h.api.addCluster("web", false)
+		h.api.networks[c.Id].AuthorizedCidrs = []string{"10.0.0.0/8"}
+		_, errOut, code := h.run(args...)
+		if code == 0 || strings.Contains(errOut, "Warning:") || !strings.Contains(errOut, "--allow-any") {
+			t.Errorf("%v: exit %d, stderr %q", args, code, errOut)
+		}
+		if b := h.api.body("PUT", "/clusters/"+c.Id.String()+"/network"); b != nil {
+			t.Errorf("%v: sent %s", args, b)
+		}
+	}
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.networks[c.Id].AuthorizedCidrs = []string{"10.0.0.0/8"}
+	if _, errOut, code := h.run("network", "allow", "web", "::/0", "--allow-any"); code != 0 {
+		t.Fatalf("allow ::/0 --allow-any: exit %d, stderr %q", code, errOut)
+	}
+	if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, []string{"10.0.0.0/8", "::/0"}) {
+		t.Errorf("stored %v", got)
+	}
+	// A /0 already stored opens nothing new, so keeping it needs no flag.
+	if _, errOut, code := h.run("network", "set", "web", "::/0", "192.0.2.0/24"); code != 0 {
+		t.Errorf("set keeping ::/0: exit %d, stderr %q", code, errOut)
+	}
+	// An empty list already admits every address, so a /0 only narrows it.
+	h = newHarness(t).signedIn()
+	c = h.api.addCluster("web", false)
+	if _, errOut, code := h.run("network", "allow", "web", "0.0.0.0/0"); code != 0 {
+		t.Fatalf("allow 0.0.0.0/0 on an open cluster: exit %d, stderr %q", code, errOut)
+	}
+	if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, []string{"0.0.0.0/0"}) {
+		t.Errorf("open cluster: stored %v", got)
+	}
+}
+
+func TestBroadIPv6NetworkWarns(t *testing.T) {
+	h := newHarness(t).signedIn()
+	h.api.addCluster("web", false)
+	_, errOut, code := h.run("network", "allow", "web", "2000::/3", "2001:db8::/16", "2001:db8::/32")
+	if code != 0 || !strings.Contains(errOut, "Warning: 2000::/3 admits 1/8 of all IPv6 addresses.") || strings.Contains(errOut, "/16 admits") || strings.Contains(errOut, "/32 admits") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
 	}
 }
