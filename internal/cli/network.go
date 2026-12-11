@@ -1,0 +1,179 @@
+package cli
+
+import (
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/norkeel/aether-cli/internal/client"
+	"github.com/norkeel/aether-cli/internal/output"
+)
+
+func (a *app) networkCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "network",
+		Short: "Show and change who may reach a cluster's API (authorized networks)",
+		Long: `A cluster's authorized networks are the source addresses (CIDRs) allowed
+to reach its Kubernetes API, on the public endpoint and through the Norkeel
+API. An empty list accepts every address; credentials still apply.
+
+A bare address is taken as a single host (/32 or /128).`,
+	}
+	cmd.AddCommand(a.networkShowCmd(), a.networkAllowCmd(), a.networkRemoveCmd(), a.networkSetCmd())
+	return cmd
+}
+
+// normalizeCIDRs parses each entry as a prefix or a bare address, returning
+// the canonical prefix form the API stores.
+func normalizeCIDRs(in []string) ([]string, error) {
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if p, err := netip.ParsePrefix(s); err == nil {
+			out = append(out, p.Masked().String())
+			continue
+		}
+		ip, err := netip.ParseAddr(s)
+		if err != nil {
+			return nil, fmt.Errorf("%q is neither a CIDR nor an IP address", s)
+		}
+		out = append(out, netip.PrefixFrom(ip, ip.BitLen()).String())
+	}
+	return out, nil
+}
+
+func (a *app) printNetwork(n client.ClusterNetwork) error {
+	if a.flagOutput != "table" {
+		return a.print(n, output.Table{})
+	}
+	allowed := "any address (no restriction)"
+	if len(n.AuthorizedCidrs) > 0 {
+		allowed = strings.Join(n.AuthorizedCidrs, ", ")
+	}
+	pairs := [][2]string{{"Cluster", n.ClusterId.String()}, {"Authorized networks", allowed}}
+	if rl := n.ApiServerRateLimit; rl != nil {
+		pairs = append(pairs, [2]string{"Rate limit", fmt.Sprintf("%d connections/s, burst %d", rl.MaxConnectionsPerSecond, rl.Burst)})
+	}
+	return output.Fields(a.out, pairs)
+}
+
+// updateNetwork reads the cluster's network settings, lets edit change the
+// CIDR list, and writes the result back with the rate limit untouched.
+func (a *app) updateNetwork(cmd *cobra.Command, ref string, allowAny bool, edit func([]string) []string) error {
+	ctx := cmd.Context()
+	c, org, cl, err := a.resolveCluster(cmd, ref)
+	if err != nil {
+		return err
+	}
+	r, err := c.GetClusterNetworkWithResponse(ctx, org, cl.Id)
+	if err := check(r, err, 200); err != nil {
+		return err
+	}
+	cur := r.JSON200
+	next := edit(slices.Clone(cur.AuthorizedCidrs))
+	if len(next) == 0 && len(cur.AuthorizedCidrs) > 0 && !allowAny {
+		return fmt.Errorf("this would leave cluster %s with no authorized networks, which opens its API to every address; pass --allow-any if that is what you want", cl.Name)
+	}
+	if slices.Equal(next, cur.AuthorizedCidrs) {
+		fmt.Fprintln(a.errOut, "No change.")
+		return a.printNetwork(*cur)
+	}
+	u, err := c.UpsertClusterNetworkWithResponse(ctx, org, cl.Id, client.UpsertClusterNetworkRequest{
+		AuthorizedCidrs:    next,
+		ApiServerRateLimit: cur.ApiServerRateLimit,
+	})
+	if err := check(u, err, 200); err != nil {
+		return err
+	}
+	return a.printNetwork(*u.JSON200)
+}
+
+func (a *app) networkShowCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "show <cluster>",
+		Short: "Show a cluster's authorized networks",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c, org, cl, err := a.resolveCluster(cmd, args[0])
+			if err != nil {
+				return err
+			}
+			r, err := c.GetClusterNetworkWithResponse(cmd.Context(), org, cl.Id)
+			if err := check(r, err, 200); err != nil {
+				return err
+			}
+			return a.printNetwork(*r.JSON200)
+		},
+	}
+}
+
+func (a *app) networkAllowCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "allow <cluster> <cidr>...",
+		Short: "Add networks to a cluster's authorized networks",
+		Long: `Add networks to a cluster's authorized networks. On a cluster that
+accepts every address today, this restricts it to the networks given.`,
+		Args: cobra.MinimumNArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			add, err := normalizeCIDRs(args[1:])
+			if err != nil {
+				return err
+			}
+			return a.updateNetwork(cmd, args[0], false, func(cur []string) []string {
+				for _, c := range add {
+					if !slices.Contains(cur, c) {
+						cur = append(cur, c)
+					}
+				}
+				return cur
+			})
+		},
+	}
+}
+
+func (a *app) networkRemoveCmd() *cobra.Command {
+	var allowAny bool
+	cmd := &cobra.Command{
+		Use:     "remove <cluster> <cidr>...",
+		Aliases: []string{"deny"},
+		Short:   "Remove networks from a cluster's authorized networks",
+		Args:    cobra.MinimumNArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			drop, err := normalizeCIDRs(args[1:])
+			if err != nil {
+				return err
+			}
+			return a.updateNetwork(cmd, args[0], allowAny, func(cur []string) []string {
+				return slices.DeleteFunc(cur, func(c string) bool { return slices.Contains(drop, c) })
+			})
+		},
+	}
+	cmd.Flags().BoolVar(&allowAny, "allow-any", false, "allow removing the last network, which opens the API to every address")
+	return cmd
+}
+
+func (a *app) networkSetCmd() *cobra.Command {
+	var allowAny bool
+	cmd := &cobra.Command{
+		Use:   "set <cluster> [cidr...]",
+		Short: "Replace a cluster's authorized networks",
+		Long: `Replace a cluster's authorized networks with the list given. With no
+networks and --allow-any, the API accepts every address.`,
+		Args: cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			set, err := normalizeCIDRs(args[1:])
+			if err != nil {
+				return err
+			}
+			if len(set) == 0 && !allowAny {
+				return fmt.Errorf("give at least one network, or --allow-any to accept every address")
+			}
+			return a.updateNetwork(cmd, args[0], allowAny, func([]string) []string { return set })
+		},
+	}
+	cmd.Flags().BoolVar(&allowAny, "allow-any", false, "with no networks: accept every address")
+	return cmd
+}
