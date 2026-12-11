@@ -176,10 +176,14 @@ func TestAuthStatusErrors(t *testing.T) {
 		!strings.Contains(out, "Token:") || strings.Contains(out, "Organization:") {
 		t.Fatalf("several orgs: exit %d, stdout %q, stderr %q", code, out, errOut)
 	}
-	// An organization id the API does not know.
-	h.env["NORKEEL_ORGANIZATION_ID"] = uuid.NewString()
-	if _, errOut, code := h.run("auth", "status"); code == 0 || !strings.Contains(errOut, "no such organization") {
-		t.Fatalf("unknown org: exit %d, stderr %q", code, errOut)
+	// An organization id the API does not know, from the environment: the
+	// status names it as it does one given with --org.
+	missing := uuid.NewString()
+	h.env["NORKEEL_ORGANIZATION_ID"] = missing
+	out, errOut, code = h.run("auth", "status")
+	if code == 0 || !strings.Contains(errOut, "no such organization") ||
+		!strings.Contains(squash(out), "Organization: "+missing+" (could not be read: see the error)") {
+		t.Fatalf("unknown org: exit %d, stdout %q, stderr %q", code, out, errOut)
 	}
 }
 

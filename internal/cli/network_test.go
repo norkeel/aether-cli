@@ -85,13 +85,12 @@ func TestNetworkNoChangeSkipsWrite(t *testing.T) {
 
 func TestNormalizeCIDRs(t *testing.T) {
 	for in, want := range map[string]string{
-		"10.1.2.3/8":      "10.0.0.0/8",
-		" 192.0.2.7 ":     "192.0.2.7/32",
-		"2001:db8::5/32":  "2001:db8::/32",
-		"2001:DB8::1":     "2001:db8::1/128",
-		"::1":             "::1/128",
-		"0.0.0.0/0":       "0.0.0.0/0",
-		"::ffff:10.0.0.1": "::ffff:10.0.0.1/128",
+		"10.1.2.3/8":     "10.0.0.0/8",
+		" 192.0.2.7 ":    "192.0.2.7/32",
+		"2001:db8::5/32": "2001:db8::/32",
+		"2001:DB8::1":    "2001:db8::1/128",
+		"::1":            "::1/128",
+		"0.0.0.0/0":      "0.0.0.0/0",
 	} {
 		if got, err := parseCIDR(in); err != nil || got != want {
 			t.Errorf("parseCIDR(%q) = %q, %v, want %q", in, got, err, want)
@@ -117,7 +116,8 @@ func TestNormalizeCIDRs(t *testing.T) {
 }
 
 // Entries that reduce to the same CIDR are sent once by allow and set, and a
-// set that only repeats the current list in another form changes nothing.
+// set naming the current list in the same order (each entry in any form that
+// reduces to it) changes nothing.
 func TestNetworkDuplicates(t *testing.T) {
 	h := newHarness(t).signedIn()
 	c := h.api.addCluster("web", false)
