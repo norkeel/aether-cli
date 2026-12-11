@@ -505,3 +505,40 @@ func TestShortMappedPrefixIsRefused(t *testing.T) {
 		t.Fatalf("exit %d, stderr %q, stored %v", code, errOut, h.api.network(c.Id).AuthorizedCidrs)
 	}
 }
+
+// A mapped prefix of /0 to /2 is a real IPv6 network: the refusal must not
+// say it matches no client, and must never suggest 0.0.0.0/0.
+func TestVeryShortMappedPrefixRefusal(t *testing.T) {
+	for in, net := range map[string]string{
+		"::ffff:203.0.113.7/0": "::/0",
+		"::ffff:203.0.113.7/1": "::/1",
+		"::ffff:203.0.113.7/2": "::/2",
+	} {
+		_, err := parseCIDR(in)
+		if err == nil {
+			t.Fatalf("parseCIDR(%q) accepted", in)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "the network "+net) || strings.Contains(msg, "matches no client") || strings.Contains(msg, "0.0.0.0/") || strings.Contains(msg, "such as") {
+			t.Errorf("parseCIDR(%q) error %q", in, msg)
+		}
+	}
+	if _, err := parseCIDR("::ffff:203.0.113.9/24"); err == nil || !strings.Contains(err.Error(), "such as 203.0.113.0/24") {
+		t.Errorf("/24 error = %v", err)
+	}
+}
+
+func TestBroadIPv4NetworkWarns(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	_, errOut, code := h.run("network", "allow", "web", "::ffff:203.0.113.7/97", "10.0.0.0/8")
+	if code != 0 || !strings.Contains(errOut, "Warning: 128.0.0.0/1 admits 1/2 of all IPv4 addresses.") || strings.Contains(errOut, "10.0.0.0/8 admits") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Contains(got, "128.0.0.0/1") {
+		t.Errorf("stored %v", got)
+	}
+	if _, errOut, _ := h.run("network", "set", "web", "0.0.0.0/0"); !strings.Contains(errOut, "Warning: 0.0.0.0/0 admits every IPv4 address.") {
+		t.Errorf("set 0.0.0.0/0 stderr %q", errOut)
+	}
+}
