@@ -89,8 +89,9 @@ func (a *app) warnBroad(add []netip.Prefix) {
 // opensToAll says how next would open the API to every address of a family
 // that cur does not already admit: by being empty where cur is not, or by
 // holding networks that together cover all of IPv4 or IPv6 (a /0, or halves
-// such as 0.0.0.0/1 and 128.0.0.0/1). It returns "" when nothing new opens.
-// updateNetwork refuses such a change without --allow-any.
+// such as 0.0.0.0/1 and 128.0.0.0/1). It names every family it opens, and
+// returns "" when nothing new opens. updateNetwork refuses such a change
+// without --allow-any.
 func opensToAll(cur, next []string) string {
 	if len(cur) == 0 {
 		// An empty list already admits every address: next can only narrow it.
@@ -100,22 +101,41 @@ func opensToAll(cur, next []string) string {
 		return "leaves no authorized networks, which opens the API to every address"
 	}
 	curP, nextP := prefixes(cur), prefixes(next)
+	var why []string
 	for _, all := range []netip.Prefix{allIPv4, allIPv6} {
-		if !covers(nextP, all) || covers(curP, all) {
+		if !opensFamily(curP, nextP, all) {
 			continue
 		}
 		if slices.Contains(nextP, all) {
-			return fmt.Sprintf("adds %s, which opens the API to every %s address", all, family(all))
+			why = append(why, fmt.Sprintf("adds %s, which opens the API to every %s address", all, family(all)))
+			continue
 		}
-		return fmt.Sprintf("adds networks that together cover every %s address (%s), which opens the API to all of them", family(all), all)
+		why = append(why, fmt.Sprintf("adds networks that together cover every %s address a client connects from (%s), which opens the API to all of them", family(all), all))
 	}
-	return ""
+	return strings.Join(why, ", and ")
+}
+
+// opensFamily reports whether nextP covers every address of the family all
+// that a client connects from, and curP does not. The networks noClient lists
+// need no covering: allow and set refuse them, so a list that holds the rest
+// of a family (1.0.0.0/8 up to 128.0.0.0/1) already admits all its clients.
+func opensFamily(curP, nextP []netip.Prefix, all netip.Prefix) bool {
+	nc := noClient[all]
+	return covers(slices.Concat(nextP, nc), all) && !covers(slices.Concat(curP, nc), all)
 }
 
 var (
 	allIPv4 = netip.MustParsePrefix("0.0.0.0/0")
 	allIPv6 = netip.MustParsePrefix("::/0")
 )
+
+// noClient holds, for each whole family, the networks no client connects
+// from and that allow and set never write: 0.0.0.0/8, and the IPv4-mapped
+// ::ffff:0:0/96, as the API unmaps client addresses before matching them.
+var noClient = map[netip.Prefix][]netip.Prefix{
+	allIPv4: {thisNetwork},
+	allIPv6: {netip.MustParsePrefix("::ffff:0:0/96")},
+}
 
 // prefixes parses the entries of list that parse, masked.
 func prefixes(list []string) []netip.Prefix {
@@ -198,6 +218,10 @@ func parsePrefix(s string) (netip.Prefix, error) {
 // refused: it is no IPv4 network (as IPv6, /2 and shorter even admit real
 // IPv6 clients), and is most likely an IPv4 prefix length typed after a mapped
 // address.
+//
+// Networks that match no client are refused too: the unspecified address
+// (0.0.0.0, ::), any network inside 0.0.0.0/8, and the deprecated
+// IPv4-compatible form (::10.0.0.1), which the API stores as an IPv6 address.
 func parseCIDR(s string) (string, error) {
 	p, err := parsePrefix(s)
 	if err != nil {
@@ -221,7 +245,11 @@ func parseCIDR(s string) (string, error) {
 		// ::10.0.0.1 is the deprecated IPv4-compatible form: the API stores
 		// it as the IPv6 address ::a00:1, which no client connects from.
 		// :: and ::1 are not IPv4-compatible (RFC 4291 2.5.5.1).
-		msg := fmt.Sprintf("%q is an IPv4-compatible IPv6 address, which matches no client; give the IPv4 form instead", strings.TrimSpace(s))
+		what := "is an IPv4-compatible IPv6 address"
+		if !p.IsSingleIP() {
+			what = "lies in ::/96, the IPv4-compatible range"
+		}
+		msg := fmt.Sprintf("%q %s, which matches no client; give the IPv4 form instead", strings.TrimSpace(s), what)
 		b := ip.As16()
 		example := netip.PrefixFrom(netip.AddrFrom4([4]byte(b[12:])), p.Bits()-96)
 		return "", refusal(msg, example, example)
@@ -344,11 +372,20 @@ func (a *app) updateNetwork(cmd *cobra.Command, ref string, allowAny bool, edit 
 		fmt.Fprintln(a.errOut, "No change.")
 		return a.printNetwork(*cur)
 	}
-	if why == "" {
-		// A change that opens a whole family was confirmed with
-		// --allow-any: warning about its parts would only repeat that.
-		a.warnBroad(add)
+	if why != "" {
+		// Opening a whole family was confirmed with --allow-any: warning
+		// about that family's parts would only repeat it. Networks of a
+		// family the change does not open are still warned about.
+		curP, nextP := prefixes(cur.AuthorizedCidrs), prefixes(next)
+		add = slices.DeleteFunc(add, func(p netip.Prefix) bool {
+			all := allIPv4
+			if p.Addr().Is6() {
+				all = allIPv6
+			}
+			return opensFamily(curP, nextP, all)
+		})
 	}
+	a.warnBroad(add)
 	u, err := c.UpsertClusterNetworkWithResponse(ctx, org, cl.Id, client.UpsertClusterNetworkRequest{
 		AuthorizedCidrs:    next,
 		ApiServerRateLimit: cur.ApiServerRateLimit,
@@ -401,7 +438,7 @@ accepts every address today, this restricts it to the networks given.`,
 			})
 		},
 	}
-	cmd.Flags().BoolVar(&allowAny, "allow-any", false, "allow 0.0.0.0/0 or ::/0, which opens the API to every IPv4 or IPv6 address")
+	cmd.Flags().BoolVar(&allowAny, "allow-any", false, "allow 0.0.0.0/0, ::/0 or networks that together cover a family, which open the API to every IPv4 or IPv6 address")
 	return cmd
 }
 
@@ -458,8 +495,9 @@ func (a *app) networkSetCmd() *cobra.Command {
 		Use:   "set <cluster> [cidr...]",
 		Short: "Replace a cluster's authorized networks",
 		Long: `Replace a cluster's authorized networks with the list given. With no
-networks and --allow-any, the API accepts every address. 0.0.0.0/0 and ::/0
-need --allow-any too.`,
+networks and --allow-any, the API accepts every address. 0.0.0.0/0, ::/0 and
+networks that together cover a whole family need --allow-any too, unless the
+cluster already admits every address of that family.`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			set, err := normalizeCIDRs(args[1:])
@@ -472,6 +510,6 @@ need --allow-any too.`,
 			return a.updateNetwork(cmd, args[0], allowAny, func([]string) ([]string, error) { return set, nil })
 		},
 	}
-	cmd.Flags().BoolVar(&allowAny, "allow-any", false, "allow no networks, 0.0.0.0/0 or ::/0, which open the API to every address")
+	cmd.Flags().BoolVar(&allowAny, "allow-any", false, "allow no networks, 0.0.0.0/0, ::/0 or networks that together cover a family, which open the API to every address")
 	return cmd
 }

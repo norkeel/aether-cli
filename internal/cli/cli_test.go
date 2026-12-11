@@ -795,3 +795,33 @@ func TestIPv4CompatibleIsRefused(t *testing.T) {
 		t.Errorf("::1 = %q, %v", got, err)
 	}
 }
+
+// A set that covers every IPv4 address but 0.0.0.0/8, which allow refuses as
+// matching no client, opens the API as 0.0.0.0/0 does.
+func TestCoverAllButThisNetworkNeedsAllowAny(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.networks[c.Id].AuthorizedCidrs = []string{"10.0.0.0/8"}
+	args := []string{"network", "set", "web", "1.0.0.0/8", "2.0.0.0/7", "4.0.0.0/6", "8.0.0.0/5", "16.0.0.0/4", "32.0.0.0/3", "64.0.0.0/2", "128.0.0.0/1"}
+	if _, errOut, code := h.run(args...); code == 0 || !strings.Contains(errOut, "together cover every IPv4") {
+		t.Errorf("exit %d, stderr %q", code, errOut)
+	}
+	if _, errOut, code := h.run(append(args, "--allow-any")...); code != 0 {
+		t.Errorf("--allow-any: exit %d, stderr %q", code, errOut)
+	}
+}
+
+// A change that opens both families names both; --allow-any for one family
+// still warns about broad networks of the other.
+func TestOpensBothFamiliesAndWarnsOtherFamily(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.networks[c.Id].AuthorizedCidrs = []string{"10.0.0.0/8"}
+	if _, errOut, code := h.run("network", "set", "web", "0.0.0.0/0", "::/0"); code == 0 || !strings.Contains(errOut, "every IPv4 address") || !strings.Contains(errOut, "every IPv6 address") {
+		t.Errorf("both families: exit %d, stderr %q", code, errOut)
+	}
+	_, errOut, code := h.run("network", "set", "web", "0.0.0.0/1", "128.0.0.0/1", "2000::/3", "--allow-any")
+	if code != 0 || !strings.Contains(errOut, "Warning: 2000::/3") || strings.Contains(errOut, "Warning: 0.0.0.0/1") || strings.Contains(errOut, "Warning: 128.0.0.0/1") {
+		t.Errorf("other family: exit %d, stderr %q", code, errOut)
+	}
+}
