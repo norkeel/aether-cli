@@ -203,6 +203,7 @@ func (a *app) authStatusCmd() *cobra.Command {
 				TokenSource  string               `json:"token_source,omitempty"`
 				Organization *client.Organization `json:"organization,omitempty"`
 			}{Endpoint: a.s.Endpoint, SettingsFile: a.cfgPath}
+			var orgErr error
 			pairs := func() [][2]string {
 				p := [][2]string{{"Endpoint", st.Endpoint}, {"Settings file", st.SettingsFile}}
 				switch {
@@ -213,19 +214,25 @@ func (a *app) authStatusCmd() *cobra.Command {
 				default:
 					p = append(p, [2]string{"Token", "none (run `norkeel auth login`)"})
 				}
-				if o := st.Organization; o != nil {
+				switch o := st.Organization; {
+				case o != nil:
 					p = append(p, [2]string{"Organization", fmt.Sprintf("%s (%s, %s)", o.Name, o.Slug, o.Id)})
+				case orgErr != nil && a.s.OrganizationID != "":
+					// The organization asked for is the likeliest culprit.
+					p = append(p, [2]string{"Organization", a.s.OrganizationID + " (could not be read: see the error)"})
 				}
 				return p
 			}
-			var orgErr error
 			if a.s.Token != "" {
 				st.Token, st.TokenSource = maskToken(a.s.Token), a.s.TokenSource
 				st.Organization, orgErr = a.currentOrg(cmd.Context())
 			}
 			// Print what is known even when the organization lookup failed:
-			// the endpoint and the token are the first things to check then.
-			return cmp.Or(a.printObject(st, pairs), orgErr)
+			// the endpoint, the token and the organization asked for are the
+			// first things to check then. The lookup's error is the one to
+			// report; a print error only matters when there is none.
+			printErr := a.printObject(st, pairs)
+			return cmp.Or(orgErr, printErr)
 		},
 	}
 }

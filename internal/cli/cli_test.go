@@ -430,9 +430,16 @@ func TestNetworkSetDropsDuplicates(t *testing.T) {
 
 func TestAuthStatusShowsWhatItCanWhenTheOrgFails(t *testing.T) {
 	h := newHarness(t).signedIn()
-	h.env["NORKEEL_ORGANIZATION_ID"] = "00000000-0000-0000-0000-000000000001"
+	const missing = "00000000-0000-0000-0000-000000000001"
+	h.env["NORKEEL_ORGANIZATION_ID"] = missing
 	out, errOut, code := h.run("auth", "status")
-	if code == 0 || !strings.Contains(out, "Endpoint") || !strings.Contains(out, "Token") || !strings.Contains(errOut, "no such organization") {
+	if code == 0 || !strings.Contains(out, h.api.srv.URL) || !strings.Contains(out, "norkeel_01234567… from ") ||
+		strings.Contains(out, testToken) || !strings.Contains(out, missing) || !strings.Contains(errOut, "no such organization") {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
+	}
+	out, _, code = h.run("auth", "status", "-o", "json")
+	var st map[string]any
+	if code == 0 || json.Unmarshal([]byte(out), &st) != nil || st["token"] != "norkeel_01234567…" || st["organization"] != nil {
+		t.Fatalf("json status: exit %d, %q", code, out)
 	}
 }
