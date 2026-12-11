@@ -75,7 +75,7 @@ func TestNodePoolsCreateWait(t *testing.T) {
 			t.Errorf("stderr missing %q: %q", want, errOut)
 		}
 	}
-	if !strings.Contains(squash(out), "Status: ready") {
+	if !strings.Contains(squash(out), "Status: ready") || !strings.Contains(squash(out), "Nodes: 2 running, 2 desired (min 1, max 4)") {
 		t.Errorf("stdout = %q", out)
 	}
 	var req client.CreateNodePoolRequest

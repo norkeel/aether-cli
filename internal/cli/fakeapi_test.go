@@ -124,6 +124,10 @@ func (f *fakeAPI) addPool(c *client.Cluster, name string, min, desired, max int)
 	return p
 }
 
+// maxFakePages bounds the cursors one fake hands out, far above what any test
+// lists.
+const maxFakePages = 1000
+
 // paged returns the page of items the request's cursor points at, and the
 // next cursor, following pageLimit.
 func paged[T any](f *fakeAPI, r *http.Request, items []T) ([]T, *string) {
@@ -137,6 +141,12 @@ func paged[T any](f *fakeAPI, r *http.Request, items []T) ([]T, *string) {
 	off := f.cursors[r.URL.Query().Get("cursor")]
 	end := min(off+f.pageLimit, len(items))
 	if end == len(items) {
+		return items[off:], nil
+	}
+	// A client that does not send next_cursor back gets the first page
+	// again, with a new cursor, forever: fail the test instead of hanging.
+	if len(f.cursors) >= maxFakePages {
+		f.t.Errorf("served %d pages: the client does not follow next_cursor", len(f.cursors))
 		return items[off:], nil
 	}
 	next := uuid.NewString()
@@ -192,11 +202,13 @@ func (f *fakeAPI) requestCount() int {
 }
 
 // query returns the raw query of the last GET of path, path relative to the
-// organization.
-func (f *fakeAPI) query(path string) string {
+// organization, and whether path was read at all (a GET without a query also
+// returns "").
+func (f *fakeAPI) query(path string) (string, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.queries["/api/v1/organizations/"+f.org.Id.String()+path]
+	q, ok := f.queries["/api/v1/organizations/"+f.org.Id.String()+path]
+	return q, ok
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -357,8 +369,16 @@ func (f *fakeAPI) serveCluster(w http.ResponseWriter, r *http.Request, c *client
 		if req.DesiredNodes != nil {
 			desired = *req.DesiredNodes
 		}
+		// The range defaults to the count: a fixed pool.
+		lo, hi := desired, desired
+		if req.MinNodes != nil {
+			lo = *req.MinNodes
+		}
+		if req.MaxNodes != nil {
+			hi = *req.MaxNodes
+		}
 		p := &client.NodePool{Id: uuid.New(), ClusterId: c.Id, Name: req.Name, Vcpus: req.Vcpus, MemoryGb: req.MemoryGb,
-			DiskGb: req.DiskGb, DesiredNodes: desired, MinNodes: desired, MaxNodes: desired,
+			DiskGb: req.DiskGb, DesiredNodes: desired, MinNodes: lo, MaxNodes: hi,
 			NodeLabels: req.NodeLabels, NodeTaints: req.NodeTaints, Status: client.NodePoolStatusProvisioning}
 		f.pools[c.Id] = append(f.pools[c.Id], p)
 		writeJSON(w, 202, p)
@@ -388,12 +408,16 @@ func (f *fakeAPI) servePool(w http.ResponseWriter, r *http.Request, c *client.Cl
 			apiError(w, 404, "not_found", "pool not found")
 			return
 		case client.NodePoolStatusProvisioning, client.NodePoolStatusScaling:
-			// Each read brings one more node up until the pool is complete.
+			// Each read brings one node up (or down, when scaling in) until
+			// the pool has its desired count.
 			defer func() {
-				if p.CurrentNodes < p.DesiredNodes {
+				switch {
+				case p.CurrentNodes < p.DesiredNodes:
 					p.CurrentNodes++
+				case p.CurrentNodes > p.DesiredNodes:
+					p.CurrentNodes--
 				}
-				if p.CurrentNodes >= p.DesiredNodes {
+				if p.CurrentNodes == p.DesiredNodes {
 					p.Status = client.NodePoolStatusReady
 				}
 			}()

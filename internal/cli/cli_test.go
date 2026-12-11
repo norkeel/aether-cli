@@ -196,19 +196,19 @@ func TestKubeconfigPrivateGoesThroughAPI(t *testing.T) {
 func TestNodePoolScaleFixedPoolMovesRange(t *testing.T) {
 	h := newHarness(t).signedIn()
 	c := h.api.addCluster("web", false)
-	fixed := h.api.addPool(c, "default", 2, 2, 2)
-	auto := h.api.addPool(c, "burst", 1, 2, 5)
+	h.api.addPool(c, "default", 2, 2, 2)
+	h.api.addPool(c, "burst", 1, 2, 5)
 
 	if _, errOut, code := h.run("nodepools", "scale", "default", "-c", "web", "--nodes", "4"); code != 0 {
 		t.Fatalf("fixed: exit %d: %s", code, errOut)
 	}
-	if fixed.MinNodes != 4 || fixed.DesiredNodes != 4 || fixed.MaxNodes != 4 {
+	if fixed := mustPool(t, h, c.Id, "default"); fixed.MinNodes != 4 || fixed.DesiredNodes != 4 || fixed.MaxNodes != 4 {
 		t.Errorf("fixed pool = %d/%d/%d, want 4/4/4", fixed.MinNodes, fixed.DesiredNodes, fixed.MaxNodes)
 	}
 	if _, errOut, code := h.run("nodepools", "scale", "burst", "-c", "web", "--nodes", "3"); code != 0 {
 		t.Fatalf("autoscaling: exit %d: %s", code, errOut)
 	}
-	if auto.MinNodes != 1 || auto.DesiredNodes != 3 || auto.MaxNodes != 5 {
+	if auto := mustPool(t, h, c.Id, "burst"); auto.MinNodes != 1 || auto.DesiredNodes != 3 || auto.MaxNodes != 5 {
 		t.Errorf("autoscaling pool = %d/%d/%d, want 1/3/5", auto.MinNodes, auto.DesiredNodes, auto.MaxNodes)
 	}
 	if _, errOut, code := h.run("nodepools", "scale", "burst", "-c", "web"); code == 0 || !strings.Contains(errOut, "min-nodes") {

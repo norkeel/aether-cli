@@ -132,7 +132,7 @@ func TestListsFollowEveryPage(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &cs); err != nil || len(cs) != 5 {
 		t.Fatalf("got %d clusters (%v): %s", len(cs), err, out)
 	}
-	if q := h.api.query("/clusters"); !strings.Contains(q, "limit=100") || !strings.Contains(q, "cursor=") {
+	if q, _ := h.api.query("/clusters"); !strings.Contains(q, "limit=100") || !strings.Contains(q, "cursor=") {
 		t.Errorf("last page query = %q, want limit and cursor", q)
 	}
 	out, _, code = h.run("orgs", "list")

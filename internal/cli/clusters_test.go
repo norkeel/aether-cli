@@ -32,7 +32,7 @@ func TestClustersListTableAndStatusFilter(t *testing.T) {
 	if code != 0 || strings.Contains(out, "web") || !strings.Contains(out, "db") {
 		t.Fatalf("--status: exit %d, stdout %q", code, out)
 	}
-	if q := h.api.query("/clusters"); !strings.Contains(q, "status=degraded") {
+	if q, _ := h.api.query("/clusters"); !strings.Contains(q, "status=degraded") {
 		t.Errorf("query = %q, want status=degraded", q)
 	}
 }
@@ -52,7 +52,7 @@ func TestClustersGetByIDAndAmbiguousName(t *testing.T) {
 			t.Errorf("stdout missing %q:\n%s", want, out)
 		}
 	}
-	if q := h.api.query("/clusters"); q != "" {
+	if q, listed := h.api.query("/clusters"); listed {
 		t.Errorf("get by id listed clusters (query %q)", q)
 	}
 
@@ -105,8 +105,10 @@ func TestClustersCreateWaitFailsWhenClusterFails(t *testing.T) {
 func TestClustersCreateWaitTimesOut(t *testing.T) {
 	h := newHarness(t).signedIn()
 	h.api.onClusterGet = func(c *client.Cluster) { c.Status = client.ClusterStatusProvisioning }
-	_, errOut, code := h.run("clusters", "create", "api", "--region", "hel1", "--version", "1.33", "--wait", "--timeout", "50ms")
-	if code == 0 || !strings.Contains(errOut, `gave up waiting for cluster api after 50ms (last status "provisioning")`) {
+	// Long enough that a slow machine (or -race) still completes a read
+	// before the deadline; otherwise the last status would be empty.
+	_, errOut, code := h.run("clusters", "create", "api", "--region", "hel1", "--version", "1.33", "--wait", "--timeout", "500ms")
+	if code == 0 || !strings.Contains(errOut, `gave up waiting for cluster api after 500ms (last status "provisioning")`) {
 		t.Fatalf("exit %d, stderr %q", code, errOut)
 	}
 	// The status is printed once, not on every poll.
@@ -141,10 +143,28 @@ func TestClustersUpgradeWaitWithoutObservedVersion(t *testing.T) {
 	h := newHarness(t).signedIn()
 	h.api.addCluster("web", false)
 	// An API that never reports the observed version: once the cluster left
-	// running and came back, the upgrade counts as done.
-	h.api.onClusterGet = func(c *client.Cluster) { c.ObservedKubernetesVersion = nil }
-	if _, errOut, code := h.run("clusters", "upgrade", "web", "--to", "1.34", "--wait"); code != 0 {
+	// running and came back, the upgrade counts as done. The first read still
+	// finds it running, as before the operator picks the upgrade up; that
+	// read must not end the wait.
+	gets := 0
+	h.api.onClusterGet = func(c *client.Cluster) {
+		gets++
+		c.ObservedKubernetesVersion = nil
+		switch gets {
+		case 1:
+			c.Status = client.ClusterStatusRunning
+		case 2:
+			c.Status = client.ClusterStatusUpgrading
+		default:
+			c.Status = client.ClusterStatusRunning
+		}
+	}
+	_, errOut, code := h.run("clusters", "upgrade", "web", "--to", "1.34", "--wait", "--timeout", "10s")
+	if code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if !strings.Contains(errOut, "cluster web: running\ncluster web: upgrading\ncluster web: running\n") {
+		t.Errorf("the wait ended before the cluster left running: %q", errOut)
 	}
 }
 
