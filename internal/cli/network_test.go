@@ -335,6 +335,7 @@ func TestBroadNetwork(t *testing.T) {
 
 func TestOpensToAll(t *testing.T) {
 	const empty = "leaves no authorized networks, which opens the API to every address"
+	const allIPv6Opens = "adds networks that together cover every IPv6 address a client connects from (::/0), which opens the API to all of them"
 	for _, tc := range []struct {
 		name      string
 		cur, next []string
@@ -358,8 +359,11 @@ func TestOpensToAll(t *testing.T) {
 		{"a stored /0 covers the halves", []string{"0.0.0.0/0"}, []string{"0.0.0.0/1", "128.0.0.0/1"}, ""},
 		{"dropping a half narrows", []string{"0.0.0.0/1", "128.0.0.0/1"}, []string{"0.0.0.0/1"}, ""},
 		{"all but 0.0.0.0/8 already stored", []string{"1.0.0.0/8", "2.0.0.0/7", "4.0.0.0/6", "8.0.0.0/5", "16.0.0.0/4", "32.0.0.0/3", "64.0.0.0/2", "128.0.0.0/1"}, []string{"0.0.0.0/0"}, ""},
-		{"all IPv6 but the mapped range", []string{"10.0.0.0/8"}, allIPv6But("::ffff:0:0/96"), "adds networks that together cover every IPv6 address a client connects from (::/0), which opens the API to all of them"},
-		{"all IPv6 but one more /96", []string{"10.0.0.0/8"}, allIPv6But("::fffe:0:0/96"), ""},
+		{"all IPv6 but the mapped range", []string{"10.0.0.0/8"}, coverExcept(allIPv6, ipv4Mapped), allIPv6Opens},
+		{"all IPv6 but one more /96", []string{"10.0.0.0/8"}, coverExcept(allIPv6, netip.MustParsePrefix("::fffe:0:0/96")), ""},
+		{"all IPv6 but both no-client /96s", []string{"10.0.0.0/8"}, coverExcept(allIPv6, ipv4Compatible, ipv4Mapped), allIPv6Opens},
+		{"and a real hole", []string{"10.0.0.0/8"}, coverExcept(allIPv6, ipv4Compatible, ipv4Mapped, netip.MustParsePrefix("2001:db8::/32")), ""},
+		{"stored padded /0 kept", []string{" 0.0.0.0/0 "}, []string{"0.0.0.0/0", "192.0.2.0/24"}, ""},
 	} {
 		if got := opensToAll(tc.cur, tc.next); got != tc.want {
 			t.Errorf("%s: opensToAll(%q, %q) = %q, want %q", tc.name, tc.cur, tc.next, got, tc.want)
@@ -435,21 +439,6 @@ func TestBroadIPv4WarningText(t *testing.T) {
 	}
 }
 
-// allIPv6But lists the networks that together cover every IPv6 address but
-// the prefix hole: the sibling of each prefix on the way from ::/0 down to it.
-func allIPv6But(hole string) []string {
-	h := netip.MustParsePrefix(hole)
-	var out []string
-	for t := allIPv6; t.Bits() < h.Bits(); {
-		in, sibling := halves(t)
-		if !in.Contains(h.Addr()) {
-			in, sibling = sibling, in
-		}
-		out, t = append(out, sibling.String()), in
-	}
-	return out
-}
-
 func TestHalves(t *testing.T) {
 	for in, want := range map[string]string{
 		"0.0.0.0/0":      "0.0.0.0/1 128.0.0.0/1",
@@ -480,5 +469,111 @@ func TestCoversHosts(t *testing.T) {
 	}
 	if !covers(prefixes([]string{"::", "::1"}), netip.MustParsePrefix("::/127")) {
 		t.Error("two /128s do not cover their /127")
+	}
+}
+
+func TestRepairStored(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		stored   []string
+		out      []string
+		repaired [][2]string
+	}{
+		{"empty", nil, nil, nil},
+		{"bare before its /32 merges into it", []string{"192.0.2.1", "192.0.2.1/32"}, []string{"192.0.2.1/32"}, [][2]string{{"192.0.2.1", "192.0.2.1/32"}}},
+		{"bare after its /32 is merged, not rewritten", []string{"192.0.2.1/32", "192.0.2.1"}, []string{"192.0.2.1/32"}, nil},
+		{"padding is masked too", []string{" 10.1.2.3/8 "}, []string{"10.0.0.0/8"}, [][2]string{{" 10.1.2.3/8 ", "10.0.0.0/8"}}},
+		{"an unmasked entry the API accepts stays", []string{"10.1.2.3/8", " 10.0.0.0/8 "}, []string{"10.1.2.3/8", "10.0.0.0/8"}, [][2]string{{" 10.0.0.0/8 ", "10.0.0.0/8"}}},
+		{"a stored mapped address is not unmapped", []string{"::ffff:10.0.0.1"}, []string{"::ffff:10.0.0.1/128"}, [][2]string{{"::ffff:10.0.0.1", "::ffff:10.0.0.1/128"}}},
+		{"a zone is dropped", []string{"fe80::1%eth0"}, []string{"fe80::1/128"}, [][2]string{{"fe80::1%eth0", "fe80::1/128"}}},
+		{"unrepairable entries stay, once", []string{"office-vpn", "office-vpn"}, []string{"office-vpn"}, nil},
+	} {
+		out, repaired := repairStored(tc.stored)
+		if !slices.Equal(out, tc.out) || !slices.Equal(repaired, tc.repaired) {
+			t.Errorf("%s: repairStored(%q) = %q, %q, want %q, %q", tc.name, tc.stored, out, repaired, tc.out, tc.repaired)
+		}
+	}
+}
+
+// A repaired entry is no addition: a broad one is not warned about, and the
+// Note goes to stderr after the write, leaving JSON on stdout clean.
+func TestRepairNoteAndWarnings(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.networks[c.Id].AuthorizedCidrs = []string{" 128.0.0.0/1 ", "10.0.0.0/8"}
+	out, errOut, code := h.run("network", "allow", "web", "192.0.2.0/24", "-o", "json")
+	if code != 0 || strings.Contains(errOut, "Warning") || !strings.Contains(errOut, `rewrote the stored entry " 128.0.0.0/1 " as 128.0.0.0/1`) {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	if strings.Contains(out, "rewrote") || !strings.HasPrefix(strings.TrimSpace(out), "{") {
+		t.Errorf("stdout %q", out)
+	}
+	if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, []string{"128.0.0.0/1", "10.0.0.0/8", "192.0.2.0/24"}) {
+		t.Errorf("stored %v", got)
+	}
+}
+
+// A failed write rewrote nothing, so it notes nothing; a write that keeps an
+// unrepairable entry is refused by the API, also without a Note.
+func TestRepairNoteOnlyAfterAWrite(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.networks[c.Id].AuthorizedCidrs = []string{"192.0.2.1", "10.0.0.0/8"}
+	h.api.fail["PUT /api/v1/organizations/*/clusters/*/network"] = 500
+	if _, errOut, code := h.run("network", "allow", "web", "203.0.113.0/24"); code == 0 || strings.Contains(errOut, "rewrote") {
+		t.Errorf("failed write: exit %d, stderr %q", code, errOut)
+	}
+	h.api.networks[c.Id].AuthorizedCidrs = []string{"192.0.2.1", "office-vpn"}
+	_, errOut, code := h.run("network", "allow", "web", "203.0.113.0/24")
+	if code == 0 || strings.Contains(errOut, "rewrote") || !strings.Contains(errOut, "office-vpn") {
+		t.Errorf("unrepairable: exit %d, stderr %q", code, errOut)
+	}
+	// The refused write still carried the repaired form.
+	if b := string(h.api.body("PUT", "/clusters/"+c.Id.String()+"/network")); !strings.Contains(b, `"192.0.2.1/32"`) || strings.Contains(b, `"192.0.2.1"`) {
+		t.Errorf("sent %s", b)
+	}
+	if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, []string{"192.0.2.1", "office-vpn"}) {
+		t.Errorf("a refused write changed the list: %v", got)
+	}
+}
+
+// coverExcept lists networks that together cover the masked prefix t except
+// the holes. A hole holding all of t (equal, shorter or unmasked) leaves
+// nothing to cover, so the split stops there and never halves a /128.
+func coverExcept(t netip.Prefix, holes ...netip.Prefix) []string {
+	if slices.ContainsFunc(holes, func(h netip.Prefix) bool { return h.Bits() <= t.Bits() && h.Contains(t.Addr()) }) {
+		return nil
+	}
+	if !slices.ContainsFunc(holes, t.Overlaps) {
+		return []string{t.String()}
+	}
+	lo, hi := halves(t)
+	return append(coverExcept(lo, holes...), coverExcept(hi, holes...)...)
+}
+
+// The IPv6 cover that skips both no-client /96s is made only of networks
+// allow accepts and sends as given, so it is a list a user can actually send.
+func TestIPv6NoClientCoverIsAccepted(t *testing.T) {
+	for _, s := range coverExcept(allIPv6, ipv4Compatible, ipv4Mapped) {
+		if got, err := parseCIDR(s); err != nil || got != s {
+			t.Errorf("the cover holds %s, which allow takes as %q, %v", s, got, err)
+		}
+	}
+}
+
+// A hole that holds all of the prefix to cover, or is unmasked, leaves
+// nothing to list rather than splitting down to a /128.
+func TestCoverExceptEnclosingHole(t *testing.T) {
+	for _, tc := range []struct {
+		t, hole string
+		want    []string
+	}{
+		{"2001:db8::/120", "2001:db8::/32", nil},
+		{"2001:db8::/32", "2001:db8::1/32", nil},
+		{"2001:db8::/31", "2001:db8::1/32", []string{"2001:db9::/32"}},
+	} {
+		if got := coverExcept(netip.MustParsePrefix(tc.t), netip.MustParsePrefix(tc.hole)); !slices.Equal(got, tc.want) {
+			t.Errorf("coverExcept(%s, %s) = %v, want %v", tc.t, tc.hole, got, tc.want)
+		}
 	}
 }
