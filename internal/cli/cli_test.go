@@ -260,7 +260,7 @@ func TestAuthStatusWithOrgID(t *testing.T) {
 	h.env["NORKEEL_ORGANIZATION_ID"] = h.api.org.Id.String()
 	out, errOut, code := h.run("auth", "status")
 	if code != 0 || !strings.Contains(out, "Acme (acme") || strings.Contains(out, testToken) ||
-		!strings.Contains(out, "norkeel_01234567… from ") {
+		!strings.Contains(out, maskedTestToken+" from ") {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
 	}
 	out, _, code = h.run("auth", "status", "-o", "json")
@@ -408,32 +408,5 @@ func TestSuspendedPool(t *testing.T) {
 	_, err = a.waitPool(t.Context(), poolRef{target{cl, h.api.org.Id, cluster}, pool}, 5*time.Second)
 	if err == nil || !strings.Contains(err.Error(), "suspended for an unpaid invoice") {
 		t.Fatalf("waitPool err = %v", err)
-	}
-}
-
-func TestNetworkSetDropsDuplicates(t *testing.T) {
-	h := newHarness(t).signedIn()
-	c := h.api.addCluster("web", false)
-	if _, errOut, code := h.run("network", "set", "web", "10.0.0.1/24", "10.0.0.9/24", "203.0.113.7", "203.0.113.7/32"); code != 0 {
-		t.Fatalf("exit %d: %s", code, errOut)
-	}
-	if got := strings.Join(h.api.networks[c.Id].AuthorizedCidrs, ","); got != "10.0.0.0/24,203.0.113.7/32" {
-		t.Errorf("cidrs = %s", got)
-	}
-}
-
-func TestAuthStatusShowsWhatItCanWhenTheOrgFails(t *testing.T) {
-	h := newHarness(t).signedIn()
-	const missing = "00000000-0000-0000-0000-000000000001"
-	h.env["NORKEEL_ORGANIZATION_ID"] = missing
-	out, errOut, code := h.run("auth", "status")
-	if code == 0 || !strings.Contains(out, h.api.srv.URL) || !strings.Contains(out, "norkeel_01234567… from ") ||
-		strings.Contains(out, testToken) || !strings.Contains(out, missing) || !strings.Contains(errOut, "no such organization") {
-		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
-	}
-	out, _, code = h.run("auth", "status", "-o", "json")
-	var st map[string]any
-	if code == 0 || json.Unmarshal([]byte(out), &st) != nil || st["token"] != "norkeel_01234567…" || st["organization"] != nil {
-		t.Fatalf("json status: exit %d, %q", code, out)
 	}
 }

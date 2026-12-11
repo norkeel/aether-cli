@@ -26,6 +26,9 @@ import (
 // auth status shows its display prefix as it would for a real token.
 const testToken = "norkeel_0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
 
+// maskedTestToken is how auth status shows testToken.
+const maskedTestToken = "norkeel_01234567…"
+
 // fakeAPI is an in-memory Norkeel API with just enough behaviour for the
 // commands: one organization, its clusters, pools and network settings.
 type fakeAPI struct {
