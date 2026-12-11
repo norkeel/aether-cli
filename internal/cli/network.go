@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -23,9 +24,9 @@ A bare address is taken as a single host (/32 or /128). The API matches
 IPv4 clients against IPv4 networks, so allow and set read an IPv4-mapped
 IPv6 form (::ffff:10.0.0.1, ::ffff:10.0.0.0/120) as the IPv4 network it
 spells (10.0.0.1/32, 10.0.0.0/24), and refuse a mapped prefix of /96 or
-shorter. remove takes an entry as  show  lists it: removing 10.0.0.1 also
-drops a stored ::ffff:10.0.0.1, while removing ::ffff:10.0.0.1 drops only
-that entry.`,
+shorter. Both warn about an IPv4 network shorter than /8. remove takes an
+entry as  show  lists it: removing 10.0.0.1 also drops a stored
+::ffff:10.0.0.1, while removing ::ffff:10.0.0.1 drops only that entry.`,
 	}
 	cmd.AddCommand(a.networkShowCmd(), a.networkAllowCmd(), a.networkRemoveCmd(), a.networkSetCmd())
 	return cmd
@@ -48,6 +49,32 @@ func normalizeCIDRs(in []string) ([]string, error) {
 	return out, nil
 }
 
+// networkArgs normalizes the networks given to allow or set, and warns about
+// each one that broadIPv4 flags: such a network admits a large share of the
+// IPv4 internet, which is rarely meant (::ffff:203.0.113.7/97 reads as
+// 128.0.0.0/1).
+func (a *app) networkArgs(in []string) ([]string, error) {
+	out, err := normalizeCIDRs(in)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range out {
+		// normalizeCIDRs returns canonical prefixes only.
+		if p := netip.MustParsePrefix(c); broadIPv4(p) {
+			share := "every IPv4 address"
+			if p.Bits() > 0 {
+				share = fmt.Sprintf("1/%d of all IPv4 addresses", 1<<p.Bits())
+			}
+			fmt.Fprintf(a.errOut, "Warning: %s admits %s.\n", c, share)
+		}
+	}
+	return out, nil
+}
+
+// broadIPv4 reports whether p is an IPv4 network shorter than /8: one the CLI
+// warns about, and never suggests.
+func broadIPv4(p netip.Prefix) bool { return p.Addr().Is4() && p.Bits() < 8 }
+
 // parsePrefix parses s as a prefix, or a bare address as a single host (/32
 // or /128), without changing the address family.
 func parsePrefix(s string) (netip.Prefix, error) {
@@ -69,8 +96,9 @@ func parsePrefix(s string) (netip.Prefix, error) {
 // its IPv4 equivalent: the API unmaps client addresses before matching them
 // (aether-api internal/k8sproxy/clientip.go), so a mapped entry would match
 // no one and could lock the user out. A mapped prefix of /96 or shorter is
-// refused: as IPv6 it matches no client, and unmapped it would be 0.0.0.0/0
-// at best, most likely an IPv4 prefix length typed after a mapped address.
+// refused: it is no IPv4 network (as IPv6, /2 and shorter even admit real
+// IPv6 clients), and is most likely an IPv4 prefix length typed after a mapped
+// address.
 func parseCIDR(s string) (string, error) {
 	p, err := parsePrefix(s)
 	if err != nil {
@@ -78,12 +106,17 @@ func parseCIDR(s string) (string, error) {
 	}
 	if ip := p.Addr(); ip.Is4In6() {
 		if p.Bits() <= 96 {
-			// Most likely an IPv4 length typed after a mapped address.
-			example := ip.Unmap().String()
-			if p.Bits() <= 32 {
-				example = netip.PrefixFrom(ip.Unmap(), p.Bits()).Masked().String()
+			msg := fmt.Sprintf("%q is an IPv4-mapped address with a /%d prefix, which as IPv6 is the network %s, not an IPv4 network; give the IPv4 network instead", strings.TrimSpace(s), p.Bits(), p.Masked())
+			// Suggest the network the IPv4 length names, or the bare address
+			// for a longer one, but never a network broadIPv4 flags.
+			example := netip.PrefixFrom(ip.Unmap(), min(p.Bits(), 32)).Masked()
+			switch {
+			case p.Bits() > 32:
+				return "", fmt.Errorf("%s, such as %s", msg, ip.Unmap())
+			case broadIPv4(example):
+				return "", errors.New(msg)
 			}
-			return "", fmt.Errorf("%q is an IPv4-mapped prefix of /%d, which matches no client; give the IPv4 network instead, such as %s", strings.TrimSpace(s), p.Bits(), example)
+			return "", fmt.Errorf("%s, such as %s", msg, example)
 		}
 		p = netip.PrefixFrom(ip.Unmap(), p.Bits()-96)
 	}
@@ -193,7 +226,7 @@ func (a *app) networkAllowCmd() *cobra.Command {
 accepts every address today, this restricts it to the networks given.`,
 		Args: cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			add, err := normalizeCIDRs(args[1:])
+			add, err := a.networkArgs(args[1:])
 			if err != nil {
 				return err
 			}
@@ -252,7 +285,7 @@ func (a *app) networkSetCmd() *cobra.Command {
 networks and --allow-any, the API accepts every address.`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			set, err := normalizeCIDRs(args[1:])
+			set, err := a.networkArgs(args[1:])
 			if err != nil {
 				return err
 			}

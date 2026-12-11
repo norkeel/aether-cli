@@ -491,8 +491,8 @@ func TestStoredMappedEntryIsNotItsIPv4Form(t *testing.T) {
 	}
 }
 
-// A mapped prefix of /96 or shorter matches no client as IPv6 and would
-// widen to 0.0.0.0/0 or worse if unmapped, so it is refused.
+// A mapped prefix of /96 or shorter is no IPv4 network (as IPv6, /2 and
+// shorter even admit real IPv6 clients), so it is refused.
 func TestShortMappedPrefixIsRefused(t *testing.T) {
 	for _, in := range []string{"::ffff:203.0.113.0/24", "::ffff:0:0/80", "::ffff:203.0.113.7/96"} {
 		if got, err := parseCIDR(in); err == nil || !strings.Contains(err.Error(), "give the IPv4 network") {
@@ -503,5 +503,47 @@ func TestShortMappedPrefixIsRefused(t *testing.T) {
 	c := h.api.addCluster("web", false)
 	if _, errOut, code := h.run("network", "allow", "web", "::ffff:203.0.113.7/96"); code == 0 || len(h.api.network(c.Id).AuthorizedCidrs) != 0 {
 		t.Fatalf("exit %d, stderr %q, stored %v", code, errOut, h.api.network(c.Id).AuthorizedCidrs)
+	}
+}
+
+// A mapped prefix of /0 to /2 is a real IPv6 network: the refusal must not
+// say it matches no client, and must never suggest 0.0.0.0/0. Up to /7 it
+// suggests no IPv4 network at all, since every one would be broader than /8.
+func TestVeryShortMappedPrefixRefusal(t *testing.T) {
+	for in, net := range map[string]string{
+		"::ffff:203.0.113.7/0": "::/0",
+		"::ffff:203.0.113.7/1": "::/1",
+		"::ffff:203.0.113.7/2": "::/2",
+		"::ffff:203.0.113.7/7": "::/7",
+	} {
+		_, err := parseCIDR(in)
+		if err == nil {
+			t.Fatalf("parseCIDR(%q) accepted", in)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "the network "+net) || strings.Contains(msg, "matches no client") || strings.Contains(msg, "0.0.0.0/") || strings.Contains(msg, "such as") {
+			t.Errorf("parseCIDR(%q) error %q", in, msg)
+		}
+	}
+	if _, err := parseCIDR("::ffff:203.0.113.9/24"); err == nil || !strings.Contains(err.Error(), "such as 203.0.113.0/24") {
+		t.Errorf("/24 error = %v", err)
+	}
+}
+
+func TestBroadIPv4NetworkWarns(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	_, errOut, code := h.run("network", "allow", "web", "::ffff:203.0.113.7/97", "10.0.0.0/8")
+	if code != 0 || !strings.Contains(errOut, "Warning: 128.0.0.0/1 admits 1/2 of all IPv4 addresses.") || strings.Contains(errOut, "10.0.0.0/8 admits") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Contains(got, "128.0.0.0/1") {
+		t.Errorf("stored %v", got)
+	}
+	if _, errOut, code := h.run("network", "set", "web", "0.0.0.0/0"); code != 0 || !strings.Contains(errOut, "Warning: 0.0.0.0/0 admits every IPv4 address.") {
+		t.Errorf("set 0.0.0.0/0: exit %d, stderr %q", code, errOut)
+	}
+	if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, []string{"0.0.0.0/0"}) {
+		t.Errorf("after set: stored %v", got)
 	}
 }
