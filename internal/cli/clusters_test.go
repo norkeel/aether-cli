@@ -1,0 +1,207 @@
+package cli
+
+import (
+	"encoding/json"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+
+	"github.com/norkeel/aether-cli/internal/client"
+)
+
+func TestClustersListTableAndStatusFilter(t *testing.T) {
+	h := newHarness(t).signedIn()
+	h.api.addCluster("web", true)
+	db := h.api.addCluster("db", false)
+	db.Status, db.PlanSlug = client.ClusterStatusDegraded, new("starter")
+
+	out, errOut, code := h.run("clusters", "list")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	// Rows come in the API's order (by name in the fake); columns after the
+	// id are NAME REGION VERSION STATUS ENDPOINT PLAN.
+	want := []string{"db hel1 1.33 degraded private starter", "web hel1 1.33 running public custom"}
+	if rows := tableRows(out); !slices.Equal(rows, want) {
+		t.Errorf("rows = %q, want %q", rows, want)
+	}
+
+	out, _, code = h.run("clusters", "list", "--status", "degraded")
+	if code != 0 || strings.Contains(out, "web") || !strings.Contains(out, "db") {
+		t.Fatalf("--status: exit %d, stdout %q", code, out)
+	}
+	if q, _ := h.api.query("/clusters"); !strings.Contains(q, "status=degraded") {
+		t.Errorf("query = %q, want status=degraded", q)
+	}
+}
+
+func TestClustersGetByIDAndAmbiguousName(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	c.StatusMessage, c.Endpoint = new("waiting for nodes"), new("https://10.0.0.1:6443")
+
+	out, errOut, code := h.run("clusters", "get", c.Id.String())
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	for _, want := range []string{"Name: web", "Status message: waiting for nodes", "API endpoint: private",
+		"Server: https://10.0.0.1:6443", "Plan: custom (billed per resource)", "Created: 1970-01-01T00:00:00Z"} {
+		if !strings.Contains(squash(out), want) {
+			t.Errorf("stdout missing %q:\n%s", want, out)
+		}
+	}
+	if q, listed := h.api.query("/clusters"); listed {
+		t.Errorf("get by id listed clusters (query %q)", q)
+	}
+
+	if _, errOut, code := h.run("clusters", "get", uuid.NewString()); code == 0 || !strings.Contains(errOut, "cluster not found (404 not_found)") {
+		t.Fatalf("unknown id: exit %d, stderr %q", code, errOut)
+	}
+
+	h.api.addCluster("web", true)
+	if _, errOut, code := h.run("clusters", "get", "web"); code == 0 || !strings.Contains(errOut, `2 clusters are named "web"; use the cluster id`) {
+		t.Fatalf("ambiguous: exit %d, stderr %q", code, errOut)
+	}
+}
+
+func TestClustersCreateSendsPlanAndPublicEndpoint(t *testing.T) {
+	h := newHarness(t).signedIn()
+	out, errOut, code := h.run("clusters", "create", "api", "--region", "hel1", "--version", "1.34",
+		"--plan", "starter", "--public-endpoint", "-o", "json")
+	if code != 0 || !strings.Contains(errOut, "Cluster api accepted (id ") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	var cl client.Cluster
+	if err := json.Unmarshal([]byte(out), &cl); err != nil || cl.Status != client.ClusterStatusProvisioning {
+		t.Fatalf("without --wait the accepted cluster is printed: %q (%v)", out, err)
+	}
+	var req client.CreateClusterRequest
+	if err := json.Unmarshal(h.api.body("POST", "/clusters"), &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.Name != "api" || req.Region != "hel1" || req.K8sVersion != "1.34" ||
+		str(req.Plan) != "starter" || req.PublicEndpoint == nil || !*req.PublicEndpoint {
+		t.Errorf("request = %+v", req)
+	}
+
+	if _, errOut, code := h.run("clusters", "create", "x", "--region", "hel1"); code == 0 || !strings.Contains(errOut, `"version" not set`) {
+		t.Fatalf("missing --version: exit %d, stderr %q", code, errOut)
+	}
+}
+
+func TestClustersCreateWaitFailsWhenClusterFails(t *testing.T) {
+	h := newHarness(t).signedIn()
+	h.api.onClusterGet = func(c *client.Cluster) {
+		c.Status, c.StatusMessage = client.ClusterStatusFailed, new("no capacity in hel1")
+	}
+	_, errOut, code := h.run("clusters", "create", "api", "--region", "hel1", "--version", "1.33", "--wait")
+	if code == 0 || !strings.Contains(errOut, "cluster api is failed: no capacity in hel1") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+}
+
+func TestClustersCreateWaitTimesOut(t *testing.T) {
+	h := newHarness(t).signedIn()
+	h.api.onClusterGet = func(c *client.Cluster) { c.Status = client.ClusterStatusProvisioning }
+	// Long enough that a slow machine (or -race) still completes a read
+	// before the deadline; otherwise the last status would be empty.
+	_, errOut, code := h.run("clusters", "create", "api", "--region", "hel1", "--version", "1.33", "--wait", "--timeout", "500ms")
+	if code == 0 || !strings.Contains(errOut, `gave up waiting for cluster api after 500ms (last status "provisioning")`) {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	// The status is printed once, not on every poll.
+	if n := strings.Count(errOut, "cluster api: provisioning"); n != 1 {
+		t.Errorf("status printed %d times: %q", n, errOut)
+	}
+}
+
+func TestClustersUpgradeWait(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	out, errOut, code := h.run("clusters", "upgrade", "web", "--to", "1.34", "--wait")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	for _, want := range []string{"Upgrade of web to 1.34 accepted.", "Warning: some node pools were not updated yet: pool burst is suspended",
+		"cluster web: upgrading", "cluster web: running"} {
+		if !strings.Contains(errOut, want) {
+			t.Errorf("stderr missing %q: %q", want, errOut)
+		}
+	}
+	if !strings.Contains(squash(out), "Version: 1.34") {
+		t.Errorf("stdout = %q", out)
+	}
+	var req client.UpgradeRequest
+	if err := json.Unmarshal(h.api.body("POST", "/clusters/"+c.Id.String()+"/upgrade"), &req); err != nil || req.TargetVersion != "1.34" {
+		t.Errorf("request = %+v (%v)", req, err)
+	}
+}
+
+func TestClustersUpgradeWaitWithoutObservedVersion(t *testing.T) {
+	h := newHarness(t).signedIn()
+	h.api.addCluster("web", false)
+	// An API that never reports the observed version: once the cluster left
+	// running and came back, the upgrade counts as done. The first read still
+	// finds it running, as before the operator picks the upgrade up; that
+	// read must not end the wait.
+	gets := 0
+	h.api.onClusterGet = func(c *client.Cluster) {
+		gets++
+		c.ObservedKubernetesVersion = nil
+		switch gets {
+		case 1:
+			c.Status = client.ClusterStatusRunning
+		case 2:
+			c.Status = client.ClusterStatusUpgrading
+		default:
+			c.Status = client.ClusterStatusRunning
+		}
+	}
+	_, errOut, code := h.run("clusters", "upgrade", "web", "--to", "1.34", "--wait", "--timeout", "10s")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if !strings.Contains(errOut, "cluster web: running\ncluster web: upgrading\ncluster web: running\n") {
+		t.Errorf("the wait ended before the cluster left running: %q", errOut)
+	}
+}
+
+func TestClustersUpgradeErrors(t *testing.T) {
+	h := newHarness(t).signedIn()
+	h.api.addCluster("web", false)
+	h.api.fail["POST /api/v1/organizations/*/clusters/*/upgrade"] = 422
+	if _, errOut, code := h.run("clusters", "upgrade", "web", "--to", "1.99"); code == 0 || !strings.Contains(errOut, "injected failure (422 injected)") {
+		t.Fatalf("rejected version: exit %d, stderr %q", code, errOut)
+	}
+	if _, errOut, code := h.run("clusters", "upgrade", "web"); code == 0 || !strings.Contains(errOut, `"to" not set`) {
+		t.Fatalf("no --to: exit %d, stderr %q", code, errOut)
+	}
+	if _, errOut, code := h.run("clusters", "upgrade", "nope", "--to", "1.34"); code == 0 || !strings.Contains(errOut, `no cluster named "nope"`) {
+		t.Fatalf("unknown cluster: exit %d, stderr %q", code, errOut)
+	}
+}
+
+func TestClustersUpgradeWaitFailsWhenDegraded(t *testing.T) {
+	h := newHarness(t).signedIn()
+	h.api.addCluster("web", false)
+	h.api.onClusterGet = func(c *client.Cluster) {
+		c.Status, c.StatusMessage = client.ClusterStatusDegraded, new("etcd quorum lost")
+	}
+	if _, errOut, code := h.run("clusters", "upgrade", "web", "--to", "1.34", "--wait"); code == 0 || !strings.Contains(errOut, "is degraded: etcd quorum lost") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+}
+
+func TestClustersDeleteWithYes(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	out, errOut, code := h.run("clusters", "delete", "web", "--yes")
+	if code != 0 || out != "" || !strings.Contains(errOut, "Cluster web is being deleted.") {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
+	}
+	if got, _ := h.api.cluster(c.Id); got.Status != client.ClusterStatusDeleting {
+		t.Errorf("status = %s, want deleting", got.Status)
+	}
+}
