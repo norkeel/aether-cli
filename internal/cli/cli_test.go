@@ -491,8 +491,8 @@ func TestStoredMappedEntryIsNotItsIPv4Form(t *testing.T) {
 	}
 }
 
-// A mapped prefix of /96 or shorter matches no client as IPv6 and would
-// widen to 0.0.0.0/0 or worse if unmapped, so it is refused.
+// A mapped prefix of /96 or shorter is no IPv4 network (as IPv6, /2 and
+// shorter even admit real IPv6 clients), so it is refused.
 func TestShortMappedPrefixIsRefused(t *testing.T) {
 	for _, in := range []string{"::ffff:203.0.113.0/24", "::ffff:0:0/80", "::ffff:203.0.113.7/96"} {
 		if got, err := parseCIDR(in); err == nil || !strings.Contains(err.Error(), "give the IPv4 network") {
@@ -507,12 +507,14 @@ func TestShortMappedPrefixIsRefused(t *testing.T) {
 }
 
 // A mapped prefix of /0 to /2 is a real IPv6 network: the refusal must not
-// say it matches no client, and must never suggest 0.0.0.0/0.
+// say it matches no client, and must never suggest 0.0.0.0/0. Up to /7 it
+// suggests no IPv4 network at all, since every one would be broader than /8.
 func TestVeryShortMappedPrefixRefusal(t *testing.T) {
 	for in, net := range map[string]string{
 		"::ffff:203.0.113.7/0": "::/0",
 		"::ffff:203.0.113.7/1": "::/1",
 		"::ffff:203.0.113.7/2": "::/2",
+		"::ffff:203.0.113.7/7": "::/7",
 	} {
 		_, err := parseCIDR(in)
 		if err == nil {
@@ -538,7 +540,10 @@ func TestBroadIPv4NetworkWarns(t *testing.T) {
 	if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Contains(got, "128.0.0.0/1") {
 		t.Errorf("stored %v", got)
 	}
-	if _, errOut, _ := h.run("network", "set", "web", "0.0.0.0/0"); !strings.Contains(errOut, "Warning: 0.0.0.0/0 admits every IPv4 address.") {
-		t.Errorf("set 0.0.0.0/0 stderr %q", errOut)
+	if _, errOut, code := h.run("network", "set", "web", "0.0.0.0/0"); code != 0 || !strings.Contains(errOut, "Warning: 0.0.0.0/0 admits every IPv4 address.") {
+		t.Errorf("set 0.0.0.0/0: exit %d, stderr %q", code, errOut)
+	}
+	if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, []string{"0.0.0.0/0"}) {
+		t.Errorf("after set: stored %v", got)
 	}
 }

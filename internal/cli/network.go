@@ -24,9 +24,9 @@ A bare address is taken as a single host (/32 or /128). The API matches
 IPv4 clients against IPv4 networks, so allow and set read an IPv4-mapped
 IPv6 form (::ffff:10.0.0.1, ::ffff:10.0.0.0/120) as the IPv4 network it
 spells (10.0.0.1/32, 10.0.0.0/24), and refuse a mapped prefix of /96 or
-shorter. Both warn about an IPv4 network shorter than /8. remove takes an entry as  show  lists it: removing 10.0.0.1 also
-drops a stored ::ffff:10.0.0.1, while removing ::ffff:10.0.0.1 drops only
-that entry.`,
+shorter. Both warn about an IPv4 network shorter than /8. remove takes an
+entry as  show  lists it: removing 10.0.0.1 also drops a stored
+::ffff:10.0.0.1, while removing ::ffff:10.0.0.1 drops only that entry.`,
 	}
 	cmd.AddCommand(a.networkShowCmd(), a.networkAllowCmd(), a.networkRemoveCmd(), a.networkSetCmd())
 	return cmd
@@ -51,7 +51,7 @@ func normalizeCIDRs(in []string) ([]string, error) {
 
 // networkArgs normalizes the networks given to allow or set, and warns about
 // each one that broadIPv4 flags: such a network admits a large share of the
-// IPv4 internet, which is rarely meant (::ffff:a.b.c.d/97 reads as
+// IPv4 internet, which is rarely meant (::ffff:203.0.113.7/97 reads as
 // 128.0.0.0/1).
 func (a *app) networkArgs(in []string) ([]string, error) {
 	out, err := normalizeCIDRs(in)
