@@ -580,6 +580,15 @@ func TestSlashZeroNeedsAllowAny(t *testing.T) {
 	if _, errOut, code := h.run("network", "set", "web", "::/0", "192.0.2.0/24"); code != 0 {
 		t.Errorf("set keeping ::/0: exit %d, stderr %q", code, errOut)
 	}
+	// An empty list already admits every address, so a /0 only narrows it.
+	h = newHarness(t).signedIn()
+	c = h.api.addCluster("web", false)
+	if _, errOut, code := h.run("network", "allow", "web", "0.0.0.0/0"); code != 0 {
+		t.Fatalf("allow 0.0.0.0/0 on an open cluster: exit %d, stderr %q", code, errOut)
+	}
+	if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, []string{"0.0.0.0/0"}) {
+		t.Errorf("open cluster: stored %v", got)
+	}
 }
 
 func TestBroadIPv6NetworkWarns(t *testing.T) {

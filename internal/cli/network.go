@@ -29,7 +29,7 @@ drops a stored ::ffff:10.0.0.1, while removing ::ffff:10.0.0.1 drops only
 that entry.
 
 allow and set refuse 0.0.0.0/0 and ::/0 without --allow-any, as they open
-the API to every IPv4 or IPv6 address, and warn about any IPv4 network
+the API to every IPv4 or IPv6 address, and warn about any other IPv4 network
 shorter than /8 or IPv6 network shorter than /16.`,
 	}
 	cmd.AddCommand(a.networkShowCmd(), a.networkAllowCmd(), a.networkRemoveCmd(), a.networkSetCmd())
@@ -56,7 +56,9 @@ func normalizeCIDRs(in []string) ([]string, error) {
 // networkArgs normalizes the networks given to allow or set, and warns about
 // each one broadNetwork flags: it admits a large share of the internet, which
 // is rarely meant (::ffff:203.0.113.7/97 reads as 128.0.0.0/1). A /0 gets no
-// warning: updateNetwork refuses it without --allow-any.
+// warning: updateNetwork refuses one that opens the API further without
+// --allow-any, and lets one through silently when the cluster already admits
+// it (stored, or an empty list) or --allow-any is given.
 func (a *app) networkArgs(in []string) ([]string, error) {
 	out, err := normalizeCIDRs(in)
 	if err != nil {
@@ -76,7 +78,11 @@ func (a *app) networkArgs(in []string) ([]string, error) {
 // (0.0.0.0/0 or ::/0) that cur lacks. It returns "" when next opens nothing
 // new. updateNetwork refuses such a change without --allow-any.
 func opensToAll(cur, next []string) string {
-	if len(next) == 0 && len(cur) > 0 {
+	if len(cur) == 0 {
+		// An empty list already admits every address: next can only narrow it.
+		return ""
+	}
+	if len(next) == 0 {
 		return "leaves no authorized networks, which opens the API to every address"
 	}
 	for _, c := range next {
