@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -408,5 +409,99 @@ func TestSuspendedPool(t *testing.T) {
 	_, err = a.waitPool(t.Context(), poolRef{target{cl, h.api.org.Id, cluster}, pool}, 5*time.Second)
 	if err == nil || !strings.Contains(err.Error(), "suspended for an unpaid invoice") {
 		t.Fatalf("waitPool err = %v", err)
+	}
+}
+
+func TestParseCIDRUnmapsIPv4MappedForms(t *testing.T) {
+	for in, want := range map[string]string{
+		"::ffff:10.0.0.1":     "10.0.0.1/32",
+		"::ffff:10.0.0.1/128": "10.0.0.1/32",
+		"::ffff:10.0.0.0/120": "10.0.0.0/24",
+		"2001:db8::1":         "2001:db8::1/128",
+	} {
+		if got, err := parseCIDR(in); err != nil || got != want {
+			t.Errorf("parseCIDR(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	got, err := normalizeCIDRs([]string{"::ffff:10.0.0.1", "10.0.0.1/32"})
+	if err != nil || len(got) != 1 {
+		t.Errorf("normalizeCIDRs = %v, %v; want one entry", got, err)
+	}
+}
+
+func TestNetworkSetSameEntriesIsNoChange(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.networks[c.Id].AuthorizedCidrs = []string{"10.0.0.1/24", "203.0.113.7/32"}
+	_, errOut, code := h.run("network", "set", "web", "203.0.113.7", "10.0.0.0/24")
+	if code != 0 || !strings.Contains(errOut, "No change.") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	path := "/clusters/" + c.Id.String() + "/network"
+	if b := h.api.body("PUT", path); b != nil {
+		t.Errorf("an unchanged allowlist was sent to the API: %s", b)
+	}
+
+	// A stored list holding one network twice is not the list set sends:
+	// set writes it once.
+	h.api.networks[c.Id].AuthorizedCidrs = []string{"10.0.0.0/24", "10.0.0.1/24"}
+	if _, errOut, code := h.run("network", "set", "web", "10.0.0.0/24"); code != 0 || strings.Contains(errOut, "No change.") {
+		t.Fatalf("set over duplicates: exit %d, stderr %q", code, errOut)
+	}
+	if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, []string{"10.0.0.0/24"}) {
+		t.Errorf("after set over duplicates: %v", got)
+	}
+}
+
+// A stored IPv4-mapped entry matches no client, so it is not the IPv4 network
+// it spells: set and allow of the IPv4 form must still write, and remove of
+// either spelling drops it.
+func TestStoredMappedEntryIsNotItsIPv4Form(t *testing.T) {
+	for _, args := range [][]string{
+		{"network", "set", "web", "10.0.0.1"},
+		{"network", "allow", "web", "10.0.0.1"},
+	} {
+		h := newHarness(t).signedIn()
+		c := h.api.addCluster("web", false)
+		h.api.networks[c.Id].AuthorizedCidrs = []string{"::ffff:10.0.0.1/128"}
+		_, errOut, code := h.run(args...)
+		if code != 0 || strings.Contains(errOut, "No change.") {
+			t.Fatalf("%v: exit %d, stderr %q", args, code, errOut)
+		}
+		if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Contains(got, "10.0.0.1/32") {
+			t.Errorf("%v: stored %v, want 10.0.0.1/32 in it", args, got)
+		}
+	}
+	// Removing the IPv4 spelling drops the dead mapped entry too; removing
+	// the mapped spelling drops only that entry, never the working one.
+	for spelling, want := range map[string][]string{
+		"10.0.0.1":            {"192.0.2.0/24"},
+		"::ffff:10.0.0.1":     {"10.0.0.1/32", "192.0.2.0/24"},
+		"::ffff:10.0.0.1/128": {"10.0.0.1/32", "192.0.2.0/24"},
+	} {
+		h := newHarness(t).signedIn()
+		c := h.api.addCluster("web", false)
+		h.api.networks[c.Id].AuthorizedCidrs = []string{"::ffff:10.0.0.1/128", "10.0.0.1/32", "192.0.2.0/24"}
+		if _, errOut, code := h.run("network", "remove", "web", spelling); code != 0 {
+			t.Fatalf("remove %s: exit %d, stderr %q", spelling, code, errOut)
+		}
+		if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, want) {
+			t.Errorf("remove %s: stored %v, want %v", spelling, got, want)
+		}
+	}
+}
+
+// A mapped prefix of /96 or shorter matches no client as IPv6 and would
+// widen to 0.0.0.0/0 or worse if unmapped, so it is refused.
+func TestShortMappedPrefixIsRefused(t *testing.T) {
+	for _, in := range []string{"::ffff:203.0.113.0/24", "::ffff:0:0/80", "::ffff:203.0.113.7/96"} {
+		if got, err := parseCIDR(in); err == nil || !strings.Contains(err.Error(), "give the IPv4 network") {
+			t.Errorf("parseCIDR(%q) = %q, %v; want a refusal", in, got, err)
+		}
+	}
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	if _, errOut, code := h.run("network", "allow", "web", "::ffff:203.0.113.7/96"); code == 0 || len(h.api.network(c.Id).AuthorizedCidrs) != 0 {
+		t.Fatalf("exit %d, stderr %q, stored %v", code, errOut, h.api.network(c.Id).AuthorizedCidrs)
 	}
 }
