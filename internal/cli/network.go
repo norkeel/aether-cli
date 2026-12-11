@@ -19,7 +19,13 @@ func (a *app) networkCmd() *cobra.Command {
 to reach its Kubernetes API, on the public endpoint and through the Norkeel
 API. An empty list accepts every address; credentials still apply.
 
-A bare address is taken as a single host (/32 or /128).`,
+A bare address is taken as a single host (/32 or /128). The API matches
+IPv4 clients against IPv4 networks, so allow and set read an IPv4-mapped
+IPv6 form (::ffff:10.0.0.1, ::ffff:10.0.0.0/120) as the IPv4 network it
+spells (10.0.0.1/32, 10.0.0.0/24), and refuse a mapped prefix of /96 or
+shorter. remove takes an entry as  show  lists it: removing 10.0.0.1 also
+drops a stored ::ffff:10.0.0.1, while removing ::ffff:10.0.0.1 drops only
+that entry.`,
 	}
 	cmd.AddCommand(a.networkShowCmd(), a.networkAllowCmd(), a.networkRemoveCmd(), a.networkSetCmd())
 	return cmd
@@ -62,13 +68,23 @@ func parsePrefix(s string) (netip.Prefix, error) {
 // An IPv4-mapped IPv6 form (::ffff:10.0.0.1, ::ffff:10.0.0.0/120) becomes
 // its IPv4 equivalent: the API unmaps client addresses before matching them
 // (aether-api internal/k8sproxy/clientip.go), so a mapped entry would match
-// no one and could lock the user out.
+// no one and could lock the user out. A mapped prefix of /96 or shorter is
+// refused: as IPv6 it matches no client, and unmapped it would be 0.0.0.0/0
+// at best, most likely an IPv4 prefix length typed after a mapped address.
 func parseCIDR(s string) (string, error) {
 	p, err := parsePrefix(s)
 	if err != nil {
 		return "", err
 	}
-	if ip := p.Addr(); ip.Is4In6() && p.Bits() >= 96 {
+	if ip := p.Addr(); ip.Is4In6() {
+		if p.Bits() <= 96 {
+			// Most likely an IPv4 length typed after a mapped address.
+			example := ip.Unmap().String()
+			if p.Bits() <= 32 {
+				example = netip.PrefixFrom(ip.Unmap(), p.Bits()).Masked().String()
+			}
+			return "", fmt.Errorf("%q is an IPv4-mapped prefix of /%d, which matches no client; give the IPv4 network instead, such as %s", strings.TrimSpace(s), p.Bits(), example)
+		}
 		p = netip.PrefixFrom(ip.Unmap(), p.Bits()-96)
 	}
 	return p.Masked().String(), nil
@@ -87,7 +103,9 @@ func canonicalCIDR(s string) string {
 }
 
 // sameCIDRSet reports whether two allowlists hold the same networks, in any
-// order and in any form the API may have stored them.
+// order and in any form the API may have stored them. Duplicates count: a
+// stored list holding one network twice differs from the de-duplicated list
+// set sends, so set still writes it clean.
 func sameCIDRSet(a, b []string) bool {
 	norm := func(in []string) []string {
 		out := make([]string, len(in))
@@ -95,7 +113,7 @@ func sameCIDRSet(a, b []string) bool {
 			out[i] = canonicalCIDR(s)
 		}
 		slices.Sort(out)
-		return slices.Compact(out)
+		return out
 	}
 	return slices.Equal(norm(a), norm(b))
 }
@@ -199,14 +217,22 @@ func (a *app) networkRemoveCmd() *cobra.Command {
 		Short:   "Remove networks from a cluster's authorized networks",
 		Args:    cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			drop, err := normalizeCIDRs(args[1:])
-			if err != nil {
-				return err
+			// Entries are taken as stored, not unmapped: removing the mapped
+			// spelling of a dead entry must not also take the working IPv4
+			// entry with it.
+			var drop []string
+			for _, s := range args[1:] {
+				if _, err := parsePrefix(s); err != nil {
+					return err
+				}
+				drop = append(drop, canonicalCIDR(s))
 			}
 			return a.updateNetwork(cmd, args[0], allowAny, func(cur []string) []string {
-				// Match stored entries the way the input was read, so that
-				// removing 10.0.0.1 also drops a dead ::ffff:10.0.0.1 entry.
 				return slices.DeleteFunc(cur, func(c string) bool {
+					if slices.Contains(drop, canonicalCIDR(c)) {
+						return true
+					}
+					// Removing 10.0.0.1 also drops a dead ::ffff:10.0.0.1.
 					k, err := parseCIDR(c)
 					return err == nil && slices.Contains(drop, k)
 				})
