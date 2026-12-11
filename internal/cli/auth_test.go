@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -159,7 +161,7 @@ func TestAuthStatusFromSettingsFile(t *testing.T) {
 		t.Fatalf("login: exit %d: %s", code, errOut)
 	}
 	out, errOut, code := h.run("auth", "status")
-	if code != 0 || !strings.Contains(out, "norkeel_01234567… from the settings file") || strings.Contains(out, testToken) {
+	if code != 0 || !strings.Contains(out, maskedTestToken+" from the settings file") || strings.Contains(out, testToken) {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
 	}
 }
@@ -167,14 +169,61 @@ func TestAuthStatusFromSettingsFile(t *testing.T) {
 func TestAuthStatusErrors(t *testing.T) {
 	h := newHarness(t).signedIn()
 	h.api.addOrg("globex")
-	// The organization cannot be picked: the status is still printed.
+	// The organization cannot be picked: the status is still printed, with
+	// no organization line since none was asked for.
 	out, errOut, code := h.run("auth", "status")
-	if code == 0 || !strings.Contains(errOut, "several organizations") || !strings.Contains(out, "Endpoint:") {
+	if code == 0 || !strings.Contains(errOut, "several organizations") || !strings.Contains(out, "Endpoint:") ||
+		!strings.Contains(out, "Token:") || strings.Contains(out, "Organization:") {
 		t.Fatalf("several orgs: exit %d, stdout %q, stderr %q", code, out, errOut)
 	}
 	// An organization id the API does not know.
 	h.env["NORKEEL_ORGANIZATION_ID"] = uuid.NewString()
 	if _, errOut, code := h.run("auth", "status"); code == 0 || !strings.Contains(errOut, "no such organization") {
 		t.Fatalf("unknown org: exit %d, stderr %q", code, errOut)
+	}
+}
+
+// When the organization lookup fails, auth status still shows the endpoint,
+// the masked token and the organization asked for, then the lookup's error;
+// JSON leaves the organization out rather than printing a partial one.
+func TestAuthStatusWhenTheOrgLookupFails(t *testing.T) {
+	missing := uuid.NewString()
+	for _, tc := range []struct {
+		name, org, wantErr string
+		setup              func(*harness)
+	}{
+		{"unknown id", missing, "no such organization", nil},
+		{"unknown slug", "initech", `no organization "initech"`, nil},
+		{"forbidden", "", "role does not allow this", func(h *harness) {
+			h.api.fail["GET /api/v1/organizations/*"] = 403
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t).signedIn()
+			org := cmp.Or(tc.org, h.api.org.Id.String())
+			for _, format := range []string{"table", "json"} {
+				if tc.setup != nil {
+					tc.setup(h) // the injected failure is one-shot
+				}
+				out, errOut, code := h.run("auth", "status", "--org", org, "-o", format)
+				if code == 0 || !strings.Contains(errOut, tc.wantErr) || strings.Contains(out, testToken) {
+					t.Fatalf("%s: exit %d, stdout %q, stderr %q", format, code, out, errOut)
+				}
+				if format == "json" {
+					var st map[string]any
+					if err := json.Unmarshal([]byte(out), &st); err != nil || st["token"] != maskedTestToken || st["endpoint"] != h.api.srv.URL || st["organization"] != nil {
+						t.Errorf("json = %q (%v)", out, err)
+					}
+					continue
+				}
+				got := squash(out)
+				for _, want := range []string{"Endpoint: " + h.api.srv.URL, "Token: " + maskedTestToken + " from ",
+					"Organization: " + org + " (could not be read: see the error)"} {
+					if !strings.Contains(got, want) {
+						t.Errorf("stdout missing %q:\n%s", want, out)
+					}
+				}
+			}
+		})
 	}
 }
