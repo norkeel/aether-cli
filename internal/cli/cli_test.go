@@ -905,6 +905,7 @@ func TestLegacyStoredEntriesAreRepaired(t *testing.T) {
 		{[]string{"network", "allow", "web", "203.0.113.0/24"}, []string{"192.0.2.1/32", "10.0.0.0/8", "203.0.113.0/24"}},
 		{[]string{"network", "allow", "web", "192.0.2.1"}, []string{"192.0.2.1/32", "10.0.0.0/8"}},
 		{[]string{"network", "remove", "web", "192.0.2.1"}, []string{"10.0.0.0/8"}},
+		{[]string{"network", "remove", "web", "10.0.0.0/8"}, []string{"192.0.2.1/32"}},
 	} {
 		h := newHarness(t).signedIn()
 		c := h.api.addCluster("web", false)
