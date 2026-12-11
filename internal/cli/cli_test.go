@@ -416,3 +416,23 @@ func TestSuspendedPool(t *testing.T) {
 		t.Fatalf("waitPool err = %v", err)
 	}
 }
+
+func TestNetworkSetDropsDuplicates(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	if _, errOut, code := h.run("network", "set", "web", "10.0.0.1/24", "10.0.0.9/24", "203.0.113.7", "203.0.113.7/32"); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if got := strings.Join(h.api.networks[c.Id].AuthorizedCidrs, ","); got != "10.0.0.0/24,203.0.113.7/32" {
+		t.Errorf("cidrs = %s", got)
+	}
+}
+
+func TestAuthStatusShowsWhatItCanWhenTheOrgFails(t *testing.T) {
+	h := newHarness(t).signedIn()
+	h.env["NORKEEL_ORGANIZATION_ID"] = "00000000-0000-0000-0000-000000000001"
+	out, errOut, code := h.run("auth", "status")
+	if code == 0 || !strings.Contains(out, "Endpoint") || !strings.Contains(out, "Token") || !strings.Contains(errOut, "no such organization") {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
+	}
+}

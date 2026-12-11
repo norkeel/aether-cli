@@ -218,23 +218,29 @@ func (a *app) authStatusCmd() *cobra.Command {
 				}
 				return p
 			}
-			if a.s.Token == "" {
-				return a.printObject(st, pairs)
+			var orgErr error
+			if a.s.Token != "" {
+				st.Token, st.TokenSource = maskToken(a.s.Token), a.s.TokenSource
+				st.Organization, orgErr = a.currentOrg(cmd.Context())
 			}
-			st.Token, st.TokenSource = maskToken(a.s.Token), a.s.TokenSource
-			c, id, err := a.scope(cmd.Context())
-			if err != nil {
-				_ = a.printObject(st, pairs)
-				return err
-			}
-			r, err := c.GetOrganizationWithResponse(cmd.Context(), id)
-			if err := check(r, err, 200); err != nil {
-				return err
-			}
-			st.Organization = r.JSON200
-			return a.printObject(st, pairs)
+			// Print what is known even when the organization lookup failed:
+			// the endpoint and the token are the first things to check then.
+			return cmp.Or(a.printObject(st, pairs), orgErr)
 		},
 	}
+}
+
+// currentOrg fetches the organization the settings resolve to.
+func (a *app) currentOrg(ctx context.Context) (*client.Organization, error) {
+	c, id, err := a.scope(ctx)
+	if err != nil {
+		return nil, err
+	}
+	r, err := c.GetOrganizationWithResponse(ctx, id)
+	if err := check(r, err, 200); err != nil {
+		return nil, err
+	}
+	return r.JSON200, nil
 }
 
 // maskToken shows the same non-secret prefix the Bridge lists a token by

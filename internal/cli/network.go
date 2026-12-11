@@ -26,30 +26,41 @@ A bare address is taken as a single host (/32 or /128).`,
 }
 
 // normalizeCIDRs parses each entry as a prefix or a bare address, returning
-// the canonical prefix form the API stores.
+// the canonical prefix form the API stores, once each and in the order given
+// (10.0.0.1/24 and 10.0.0.9/24 are both 10.0.0.0/24).
 func normalizeCIDRs(in []string) ([]string, error) {
 	out := make([]string, 0, len(in))
 	for _, s := range in {
-		s = strings.TrimSpace(s)
-		if p, err := netip.ParsePrefix(s); err == nil {
-			out = append(out, p.Masked().String())
-			continue
-		}
-		ip, err := netip.ParseAddr(s)
+		c, err := parseCIDR(s)
 		if err != nil {
-			return nil, fmt.Errorf("%q is neither a CIDR nor an IP address", s)
+			return nil, err
 		}
-		out = append(out, netip.PrefixFrom(ip, ip.BitLen()).String())
+		if !slices.Contains(out, c) {
+			out = append(out, c)
+		}
 	}
 	return out, nil
 }
 
-// canonicalCIDR returns s in the form normalizeCIDRs produces, or s itself
-// when it does not parse, so entries the API stored in another form still
-// compare equal to what the user typed.
+// parseCIDR returns a prefix, or a bare address as a single host (/32 or
+// /128), in canonical masked form.
+func parseCIDR(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if p, err := netip.ParsePrefix(s); err == nil {
+		return p.Masked().String(), nil
+	}
+	if ip, err := netip.ParseAddr(s); err == nil {
+		return netip.PrefixFrom(ip, ip.BitLen()).String(), nil
+	}
+	return "", fmt.Errorf("%q is neither a CIDR nor an IP address", s)
+}
+
+// canonicalCIDR returns s in the form parseCIDR produces, or s itself when it
+// does not parse, so entries the API stored in another form still compare
+// equal to what the user typed.
 func canonicalCIDR(s string) string {
-	if n, err := normalizeCIDRs([]string{s}); err == nil {
-		return n[0]
+	if c, err := parseCIDR(s); err == nil {
+		return c
 	}
 	return s
 }
