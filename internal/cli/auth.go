@@ -27,14 +27,11 @@ func readTerminalSecret(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	s, err := readInterruptibly(ctx, func() (string, error) {
+	defer term.Restore(fd, state) //nolint:errcheck // best effort; ReadPassword restores on success too
+	return readInterruptibly(ctx, func() (string, error) {
 		b, err := term.ReadPassword(fd)
 		return string(b), err
 	})
-	if ctx.Err() != nil {
-		_ = term.Restore(fd, state)
-	}
-	return s, err
 }
 
 // readInterruptibly runs read, a blocking read of a prompt's answer, and gives
@@ -52,10 +49,18 @@ func readInterruptibly(ctx context.Context, read func() (string, error)) (string
 	}()
 	select {
 	case r := <-ch:
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		return r.s, r.err
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
+}
+
+// readLine reads one line of standard input, giving up when ctx is cancelled.
+func (a *app) readLine(ctx context.Context) (string, error) {
+	return readInterruptibly(ctx, func() (string, error) { return bufio.NewReader(a.in).ReadString('\n') })
 }
 
 func (a *app) authCmd() *cobra.Command {
@@ -136,7 +141,7 @@ func (a *app) readToken(ctx context.Context, fromStdin bool) (string, error) {
 			// command is waiting for rather than hanging silently.
 			fmt.Fprintln(a.errOut, "Standard input is not a terminal: reading the API token from it.")
 		}
-		line, err := readInterruptibly(ctx, func() (string, error) { return bufio.NewReader(a.in).ReadString('\n') })
+		line, err := a.readLine(ctx)
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}

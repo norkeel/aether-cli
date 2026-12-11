@@ -176,7 +176,6 @@ func (a *app) waitCluster(ctx context.Context, t target, timeout time.Duration, 
 	// already matches the version the cluster runs before the upgrade starts:
 	// there the target only counts once the cluster has visibly moved.
 	before := str(cl.ObservedKubernetesVersion)
-	ambiguous := versionReached(before, wantVersion)
 	sawChange := false
 	err := a.poll(ctx, "cluster "+cl.Name, timeout, func(ctx context.Context) (string, bool, error) {
 		r, err := t.c.GetClusterWithResponse(ctx, t.org, cl.Id)
@@ -187,7 +186,7 @@ func (a *app) waitCluster(ctx context.Context, t target, timeout time.Duration, 
 		switch cl.Status {
 		case client.ClusterStatusRunning:
 			observed := str(cl.ObservedKubernetesVersion)
-			reached := versionReached(observed, wantVersion) && (!ambiguous || sawChange || observed != before)
+			reached := versionReached(observed, wantVersion) && (sawChange || observed != before)
 			done := wantVersion == "" || reached || (cl.ObservedKubernetesVersion == nil && sawChange)
 			return string(cl.Status), done, nil
 		case client.ClusterStatusFailed, client.ClusterStatusDegraded, client.ClusterStatusDeleting:
@@ -274,17 +273,12 @@ script pass --yes.`,
 			if !wait.on {
 				return nil
 			}
-			return a.waitGone(ctx, "cluster "+cl.Name, wait.timeout, func(ctx context.Context) (string, error) {
+			return a.waitGone(ctx, "cluster "+cl.Name, wait.timeout, func(ctx context.Context) (string, string, error) {
 				r, err := t.c.GetClusterWithResponse(ctx, t.org, cl.Id)
 				if err := check(r, err, 200); err != nil {
-					return "", err
+					return "", "", err
 				}
-				// A teardown that failed will not reach 404: say so now
-				// instead of polling until --timeout.
-				if r.JSON200.Status == client.ClusterStatusFailed {
-					return "", fmt.Errorf("cluster %s is %s: %s", cl.Name, r.JSON200.Status, str(r.JSON200.StatusMessage))
-				}
-				return string(r.JSON200.Status), nil
+				return string(r.JSON200.Status), str(r.JSON200.StatusMessage), nil
 			})
 		},
 	}

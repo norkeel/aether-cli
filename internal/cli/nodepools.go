@@ -389,17 +389,12 @@ func (a *app) poolsDeleteCmd(cluster *string) *cobra.Command {
 			if !wait.on {
 				return nil
 			}
-			return a.waitGone(ctx, "node pool "+p.pool.Name, wait.timeout, func(ctx context.Context) (string, error) {
+			return a.waitGone(ctx, "node pool "+p.pool.Name, wait.timeout, func(ctx context.Context) (string, string, error) {
 				r, err := p.c.GetNodePoolWithResponse(ctx, p.org, p.cluster.Id, p.pool.Id)
 				if err := check(r, err, 200); err != nil {
-					return "", err
+					return "", "", err
 				}
-				// A teardown that failed will not reach 404: say so now
-				// instead of polling until --timeout.
-				if r.JSON200.Status == client.NodePoolStatusFailed {
-					return "", fmt.Errorf("node pool %s is %s: %s", p.pool.Name, r.JSON200.Status, str(r.JSON200.StatusMessage))
-				}
-				return string(r.JSON200.Status), nil
+				return string(r.JSON200.Status), str(r.JSON200.StatusMessage), nil
 			})
 		},
 	}

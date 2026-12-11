@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -29,9 +28,13 @@ type waitOpts struct {
 func waitFlags(cmd *cobra.Command, w *waitOpts, what string) {
 	cmd.Flags().BoolVar(&w.on, "wait", false, "wait until "+what)
 	cmd.Flags().DurationVar(&w.timeout, "timeout", defaultWaitTimeout, "how long --wait waits")
-	cmd.PreRunE = func(*cobra.Command, []string) error {
+	prev := cmd.PreRunE
+	cmd.PreRunE = func(c *cobra.Command, args []string) error {
 		if w.on && w.timeout <= 0 {
 			return fmt.Errorf("--timeout must be positive, got %s", w.timeout)
+		}
+		if prev != nil {
+			return prev(c, args)
 		}
 		return nil
 	}
@@ -73,12 +76,17 @@ func (a *app) poll(parent context.Context, what string, timeout time.Duration, s
 	}
 }
 
-// waitGone polls get until the API answers 404.
-func (a *app) waitGone(ctx context.Context, what string, timeout time.Duration, get func(context.Context) (status string, err error)) error {
+// waitGone polls get until the API answers 404. A teardown that reads
+// "failed" will not reach 404, so it ends the wait with its message instead
+// of polling until the timeout.
+func (a *app) waitGone(ctx context.Context, what string, timeout time.Duration, get func(context.Context) (status, message string, err error)) error {
 	return a.poll(ctx, what, timeout, func(ctx context.Context) (string, bool, error) {
-		status, err := get(ctx)
-		if apiclient.IsNotFound(err) {
+		status, message, err := get(ctx)
+		switch {
+		case apiclient.IsNotFound(err):
 			return "deleted", true, nil
+		case err == nil && status == "failed":
+			return "", false, fmt.Errorf("%s is failed: %s", what, message)
 		}
 		return status, false, err
 	})
@@ -94,7 +102,7 @@ func (a *app) confirm(ctx context.Context, yes bool, kind, name string) error {
 		return fmt.Errorf("refusing to delete %s %q without --yes (standard input is not a terminal)", kind, name)
 	}
 	fmt.Fprintf(a.errOut, "This deletes %s %q and everything on it. Type its name to confirm: ", kind, name)
-	line, _ := readInterruptibly(ctx, func() (string, error) { return bufio.NewReader(a.in).ReadString('\n') })
+	line, _ := a.readLine(ctx)
 	if ctx.Err() != nil {
 		fmt.Fprintln(a.errOut)
 		return fmt.Errorf("interrupted; nothing was deleted: %w", ctx.Err())
