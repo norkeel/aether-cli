@@ -378,7 +378,7 @@ func (a *app) poolsDeleteCmd(cluster *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := a.confirm(yes, "node pool", p.pool.Name); err != nil {
+			if err := a.confirm(ctx, yes, "node pool", p.pool.Name); err != nil {
 				return err
 			}
 			r, err := p.c.DeleteNodePoolWithResponse(ctx, p.org, p.cluster.Id, p.pool.Id)
@@ -389,12 +389,12 @@ func (a *app) poolsDeleteCmd(cluster *string) *cobra.Command {
 			if !wait.on {
 				return nil
 			}
-			return a.waitGone(ctx, "node pool "+p.pool.Name, wait.timeout, func(ctx context.Context) (string, error) {
+			return a.waitGone(ctx, "node pool "+p.pool.Name, wait.timeout, func(ctx context.Context) (string, string, error) {
 				r, err := p.c.GetNodePoolWithResponse(ctx, p.org, p.cluster.Id, p.pool.Id)
 				if err := check(r, err, 200); err != nil {
-					return "", err
+					return "", "", err
 				}
-				return string(r.JSON200.Status), nil
+				return string(r.JSON200.Status), str(r.JSON200.StatusMessage), nil
 			})
 		},
 	}

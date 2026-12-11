@@ -52,9 +52,15 @@ Either way the cluster's authorized networks apply: see  norkeel network.
 				return err
 			}
 			defer hr.Body.Close()
-			body, err := io.ReadAll(io.LimitReader(hr.Body, 1<<20))
+			// Read one byte past the cap so an oversized answer is refused
+			// rather than saved truncated.
+			const maxKubeconfig = 1 << 20
+			body, err := io.ReadAll(io.LimitReader(hr.Body, maxKubeconfig+1))
 			if err != nil {
 				return err
+			}
+			if len(body) > maxKubeconfig {
+				return fmt.Errorf("the kubeconfig for %s is larger than %d bytes; refusing to save it truncated", cl.Name, maxKubeconfig)
 			}
 			if err := apiclient.Check(hr, body, 200); err != nil {
 				return err

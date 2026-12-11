@@ -100,7 +100,7 @@ func (e *Error) Error() string {
 	}
 	switch e.Status {
 	case http.StatusUnauthorized:
-		b.WriteString("\n  The API token is missing, expired or revoked: run `norkeel auth login`.")
+		b.WriteString("\n  The API token is missing, expired or revoked: check NORKEEL_API_TOKEN if it is set, or sign in with `norkeel auth login`.")
 	case http.StatusForbidden:
 		b.WriteString("\n  The token's role does not allow this, or it belongs to another organization.")
 	}

@@ -1,6 +1,6 @@
 # Applied to api/openapi.yaml by oapi-codegen before generation (see
 # oapi-codegen.yaml). oapi-codegen 2.9.0 stopped adding `omitempty` to optional
-# nullable fields, which would make the provider send `"field": null` for every
+# nullable fields, which would make the CLI send `"field": null` for every
 # pointer it leaves unset. To the API an explicit null often means "clear this
 # value", so the first action puts `omitempty` back.
 #
@@ -13,16 +13,15 @@
 # `type` list, or a `type: 'null'` branch of its `oneOf`/`anyOf`. oapi-codegen
 # also treats a property as nullable when it is a `$ref` to a nullable schema or
 # has a nullable `allOf` member, and JSONPath cannot follow those. Such a field
-# would lose `omitempty`; TestContract_OnlyRequiredNullableFieldsLackOmitempty
-# fails when that happens, and the fix is an `x-omitempty: true` action naming
+# would lose `omitempty`, and the fix is an `x-omitempty: true` action naming
 # that property.
 #
 # The remaining actions undo the first for properties that are REQUIRED and
 # nullable: there a null must reach the wire (a null `quota_gb` reverts an org
-# to the platform default). TestContract_RequiredNullableFieldsAreKnown fails
-# when the vendored spec gains or loses such a property, and
-# TestContract_OnlyRequiredNullableFieldsLackOmitempty fails when one of them
-# is not listed here.
+# to the platform default). This repository has no test that notices when the
+# vendored spec gains or loses such a property: after moving OPENAPI_REF,
+# re-check the required nullable properties against this list by hand (a
+# property that disappears fails `go generate`; a new one does not).
 overlay: 1.0.0
 info:
   title: Keep optional nullable fields out of requests when unset
