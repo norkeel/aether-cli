@@ -139,7 +139,8 @@ func paged[T any](f *fakeAPI, r *http.Request, items []T) ([]T, *string) {
 	if f.pageLimit == 0 {
 		return items, nil
 	}
-	off := f.cursors[r.URL.Query().Get("cursor")]
+	// A list that shrank since the cursor was handed out ends at its new end.
+	off := min(f.cursors[r.URL.Query().Get("cursor")], len(items))
 	end := min(off+f.pageLimit, len(items))
 	if end == len(items) {
 		return items[off:], nil
@@ -477,6 +478,12 @@ func newHarness(t *testing.T) *harness {
 
 // run executes the CLI and returns stdout, stderr and the exit code.
 func (h *harness) run(args ...string) (string, string, int) {
+	// A --wait that a regression keeps from finishing must fail the test
+	// quickly, not poll every millisecond until the 30-minute default and the
+	// go test timeout kill the whole package.
+	if slices.Contains(args, "--wait") && !slices.Contains(args, "--timeout") {
+		args = append(slices.Clip(args), "--timeout", "10s")
+	}
 	var out, errOut bytes.Buffer
 	a := &app{version: "test", in: strings.NewReader(h.stdin), out: &out, errOut: &errOut,
 		getenv:       func(k string) string { return h.env[k] },

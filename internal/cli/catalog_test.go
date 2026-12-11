@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -42,8 +43,9 @@ func TestOrgsUse(t *testing.T) {
 	if f := h.saved(); f.OrganizationID != other.Id.String() || f.Endpoint != h.api.srv.URL || f.Token != "" {
 		t.Errorf("saved %+v", f)
 	}
-	// Later commands use it without --org.
-	if out, _, code := h.run("orgs", "list"); code != 0 || !strings.Contains(squash(out), other.Id.String()+" globex GLOBEX") {
+	// Later commands use it without --org: the list marks it as the default
+	// (the columns after the id are SLUG NAME PLAN DEFAULT; PLAN is empty).
+	if out, _, code := h.run("orgs", "list"); code != 0 || !slices.Equal(tableRows(out), []string{"acme Acme", "globex GLOBEX *"}) {
 		t.Errorf("list after use: exit %d, stdout %q", code, out)
 	}
 

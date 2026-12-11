@@ -115,7 +115,9 @@ func TestClustersCreateWait(t *testing.T) {
 		t.Errorf("stdout %q, stderr %q", out, errOut)
 	}
 	var req client.CreateClusterRequest
-	_ = json.Unmarshal(h.api.body("POST", "/clusters"), &req)
+	if err := json.Unmarshal(h.api.body("POST", "/clusters"), &req); err != nil {
+		t.Fatalf("create request body: %v", err)
+	}
 	if req.PublicEndpoint != nil || req.Plan != nil {
 		t.Errorf("create sent public_endpoint/plan unasked: %+v", req)
 	}

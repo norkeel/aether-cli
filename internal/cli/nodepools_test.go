@@ -83,7 +83,8 @@ func TestNodePoolsCreateWait(t *testing.T) {
 		t.Fatal(err)
 	}
 	if req.Name != "gpu" || req.Vcpus != 8 || req.MemoryGb != 32 || req.DiskGb != 100 ||
-		*req.DesiredNodes != 2 || *req.MinNodes != 1 || *req.MaxNodes != 4 {
+		req.DesiredNodes == nil || *req.DesiredNodes != 2 || req.MinNodes == nil || *req.MinNodes != 1 ||
+		req.MaxNodes == nil || *req.MaxNodes != 4 {
 		t.Errorf("request = %+v", req)
 	}
 	if req.NodeLabels == nil || !maps.Equal(*req.NodeLabels, map[string]string{"tier": "gpu", "empty": ""}) {
