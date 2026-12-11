@@ -193,7 +193,7 @@ func TestNetworkMappedInputIsSentAsIPv4(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{"network", "allow", "web", "128.0.0.0/1", "::ffff:198.51.100.0/24"},
-		{"network", "set", "web", "0.0.0.0/0", "::ffff:0:0/96"},
+		{"network", "set", "web", "::/1", "::ffff:0:0/96"},
 	} {
 		if _, errOut, code := h.run(args...); code == 0 || !strings.Contains(errOut, "not an IPv4 network") || strings.Contains(errOut, "Warning") {
 			t.Fatalf("%v: exit %d, stderr %q", args, code, errOut)
