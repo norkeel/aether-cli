@@ -57,7 +57,10 @@ type fakeAPI struct {
 	badCursor bool
 
 	// onClusterGet and onPoolGet, when set, may change the object a GET
-	// returns (status transitions during --wait).
+	// returns (status transitions during --wait). The built-in transitions
+	// (provisioning or upgrading to running, a pool's node count stepping)
+	// are picked from the status before the hook and still apply after the
+	// response, so a hook that must hold a value sets it on every call.
 	onClusterGet func(*client.Cluster)
 	onPoolGet    func(*client.NodePool)
 	// fail maps "METHOD path-pattern" (path.Match syntax) to a status the
@@ -113,9 +116,15 @@ func (f *fakeAPI) addCluster(name string, public bool) *client.Cluster {
 	c := &client.Cluster{Id: uuid.New(), OrgId: f.org.Id, Name: name, Region: "hel1", K8sVersion: "1.33",
 		Status: client.ClusterStatusRunning, PublicEndpoint: &public, CreatedAt: time.Unix(0, 0).UTC()}
 	f.clusters[c.Id] = c
-	f.networks[c.Id] = &client.ClusterNetwork{ClusterId: c.Id, AuthorizedCidrs: []string{},
-		ApiServerRateLimit: &client.APIServerRateLimit{Burst: 20, MaxConnectionsPerSecond: 10}}
+	f.networks[c.Id] = defaultNetwork(c.Id)
 	return c
+}
+
+// defaultNetwork is a new cluster's network settings: any address, and the
+// default rate limit.
+func defaultNetwork(id uuid.UUID) *client.ClusterNetwork {
+	return &client.ClusterNetwork{ClusterId: id, AuthorizedCidrs: []string{},
+		ApiServerRateLimit: &client.APIServerRateLimit{Burst: 20, MaxConnectionsPerSecond: 10}}
 }
 
 func (f *fakeAPI) addPool(c *client.Cluster, name string, min, desired, max int) *client.NodePool {
@@ -294,6 +303,7 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 			K8sVersion: req.K8sVersion, Status: client.ClusterStatusProvisioning, PublicEndpoint: req.PublicEndpoint,
 			PlanSlug: req.Plan}
 		f.clusters[c.Id] = c
+		f.networks[c.Id] = defaultNetwork(c.Id)
 		writeJSON(w, 202, c)
 	case len(parts) >= 2 && parts[0] == "clusters":
 		id, _ := uuid.Parse(parts[1])
@@ -486,8 +496,14 @@ func newHarness(t *testing.T) *harness {
 func (h *harness) run(args ...string) (string, string, int) {
 	// A --wait that a regression keeps from finishing must fail the test
 	// quickly, not poll every millisecond until the 30-minute default and the
-	// go test timeout kill the whole package.
-	if slices.Contains(args, "--wait") && !slices.Contains(args, "--timeout") {
+	// go test timeout kill the whole package. The default itself is checked
+	// by TestWaitDefaultTimeout. A flag counts in both its "--flag value" and
+	// "--flag=value" forms: appending a second --timeout would override the
+	// test's own (the last one wins).
+	hasFlag := func(name string) bool {
+		return slices.ContainsFunc(args, func(a string) bool { return a == name || strings.HasPrefix(a, name+"=") })
+	}
+	if hasFlag("--wait") && !hasFlag("--timeout") {
 		args = append(slices.Clip(args), "--timeout", "10s")
 	}
 	var out, errOut bytes.Buffer

@@ -359,8 +359,8 @@ func TestConfirmGivesUpOnInterrupt(t *testing.T) {
 func TestWaitTimeoutMustBePositive(t *testing.T) {
 	h := newHarness(t).signedIn()
 	_, errOut, code := h.run("clusters", "create", "api", "--region", "hel1", "--version", "1.33", "--wait", "--timeout", "0s")
-	if code == 0 || !strings.Contains(errOut, "--timeout must be positive") || len(h.api.clusters) != 0 {
-		t.Fatalf("exit %d, stderr %q, clusters %d", code, errOut, len(h.api.clusters))
+	if requests := h.api.requestCount(); code == 0 || !strings.Contains(errOut, "--timeout must be positive") || requests != 0 {
+		t.Fatalf("exit %d, stderr %q, %d requests made", code, errOut, requests)
 	}
 }
 
@@ -392,8 +392,9 @@ func TestSuspendedPool(t *testing.T) {
 
 	// scale refuses up front, as the API would with 409 pool_suspended.
 	_, errOut, code := h.run("nodepools", "scale", "default", "-c", "web", "--nodes", "2")
-	if code == 0 || !strings.Contains(errOut, "suspended for an unpaid invoice") || p.DesiredNodes != 1 {
-		t.Fatalf("scale: exit %d, stderr %q, desired %d", code, errOut, p.DesiredNodes)
+	pool := mustPool(t, h, c.Id, "default")
+	if code == 0 || !strings.Contains(errOut, "suspended for an unpaid invoice") || pool.DesiredNodes != 1 {
+		t.Fatalf("scale: exit %d, stderr %q, desired %d", code, errOut, pool.DesiredNodes)
 	}
 
 	// A pool suspended while a --wait runs ends the wait at once.
@@ -403,7 +404,8 @@ func TestSuspendedPool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = a.waitPool(t.Context(), poolRef{target{cl, h.api.org.Id, *c}, *p}, 5*time.Second)
+	cluster, _ := h.api.cluster(c.Id)
+	_, err = a.waitPool(t.Context(), poolRef{target{cl, h.api.org.Id, cluster}, pool}, 5*time.Second)
 	if err == nil || !strings.Contains(err.Error(), "suspended for an unpaid invoice") {
 		t.Fatalf("waitPool err = %v", err)
 	}

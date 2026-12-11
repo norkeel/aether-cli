@@ -118,7 +118,8 @@ func TestRedirectsFollowedWithinLimit(t *testing.T) {
 			http.Redirect(w, r, srv.URL+"/hop", http.StatusFound)
 			return
 		}
-		if hops++; hops < 3 {
+		// 1 + 8 redirects: 9, the most a request may follow (10 requests).
+		if hops++; hops < 9 {
 			http.Redirect(w, r, srv.URL+"/hop", http.StatusFound)
 			return
 		}
@@ -134,14 +135,19 @@ func TestRedirectsFollowedWithinLimit(t *testing.T) {
 	if err != nil || r.StatusCode() != 200 {
 		t.Fatalf("safe redirects: %v", err)
 	}
-	// An endless loop stops after 10 hops.
+	// An endless loop stops after 10 requests.
+	served := 0
 	loop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		served++
 		http.Redirect(w, r, "/again", http.StatusFound)
 	}))
 	defer loop.Close()
 	c, _ = New(loop.URL, "t", "ua")
 	if _, err := c.ListRegionsWithResponse(t.Context()); err == nil || !strings.Contains(err.Error(), "stopped after 10 redirects") {
 		t.Fatalf("loop: %v", err)
+	}
+	if served != 10 {
+		t.Errorf("loop served %d requests, want 10", served)
 	}
 }
 

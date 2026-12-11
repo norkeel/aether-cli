@@ -88,6 +88,26 @@ func TestPaginateStopsOnError(t *testing.T) {
 	}
 }
 
+// The harness gives every --wait a short --timeout, so no other test runs on
+// the default: a default that is not positive would refuse every --wait
+// given without --timeout, and nothing else would notice.
+func TestWaitDefaultTimeout(t *testing.T) {
+	if defaultWaitTimeout <= 0 {
+		t.Fatalf("defaultWaitTimeout = %s: every --wait without --timeout would be refused", defaultWaitTimeout)
+	}
+	h := newHarness(t)
+	want := "how long --wait waits (default " + defaultWaitTimeout.String() + ")"
+	for _, cmd := range [][]string{
+		{"clusters", "create"}, {"clusters", "upgrade"}, {"clusters", "delete"},
+		{"nodepools", "create"}, {"nodepools", "scale"}, {"nodepools", "delete"},
+	} {
+		out, errOut, code := h.run(append(cmd, "--help")...)
+		if code != 0 || !strings.Contains(squash(out), want) {
+			t.Errorf("%v --help: exit %d, stdout %q, stderr %q, want %q", cmd, code, out, errOut, want)
+		}
+	}
+}
+
 func TestPollGivesUpAfterTimeoutEvenWhenStepErrs(t *testing.T) {
 	a := &app{errOut: &bytes.Buffer{}, pollInterval: time.Millisecond}
 	err := a.poll(context.Background(), "thing", 20*time.Millisecond, func(ctx context.Context) (string, bool, error) {
@@ -195,7 +215,10 @@ func TestKubeconfigOversizeRefused(t *testing.T) {
 func TestReadInterruptiblyGivesUpOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	// A read that has already finished still loses to the cancellation.
+	// A read that returns at once still loses to a context cancelled before
+	// the call. Which arm of the select wins is up to the scheduler (almost
+	// always ctx.Done), so this does not pin the ctx.Err() check on the
+	// result arm; it only pins the outcome.
 	if _, err := readInterruptibly(ctx, func() (string, error) { return "late", nil }); !errors.Is(err, context.Canceled) {
 		t.Fatalf("finished read: %v", err)
 	}

@@ -179,6 +179,29 @@ func TestNodePoolsScaleRangeAndWait(t *testing.T) {
 	}
 }
 
+// Right after an update the API can still read the pool as ready on the old
+// count, before the operator picks the change up (the fake's PUT moves it to
+// scaling at once, so this read is forced): the wait goes on until the
+// counts match.
+func TestNodePoolsScaleWaitIgnoresStaleReady(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.addPool(c, "burst", 1, 2, 5)
+	reads := 0
+	h.api.onPoolGet = func(p *client.NodePool) {
+		if reads++; reads == 1 {
+			p.Status = client.NodePoolStatusReady
+		}
+	}
+	out, errOut, code := h.run("nodepools", "scale", "burst", "-c", "web", "--nodes", "3", "--wait")
+	if code != 0 || !strings.Contains(errOut, "node pool burst: ready, 2/3 nodes\nnode pool burst: ready, 3/3 nodes\n") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	if !strings.Contains(out, "3 running, 3 desired") {
+		t.Errorf("the wait ended on the stale read: stdout %q", out)
+	}
+}
+
 // A fixed pool given an explicit range is not forced to stay fixed.
 func TestNodePoolsScaleFixedPoolWithRange(t *testing.T) {
 	h := newHarness(t).signedIn()
