@@ -18,7 +18,9 @@ import (
 	"github.com/norkeel/aether-cli/internal/client"
 )
 
-const testToken = "nk_test_0123456789abcdef"
+// testToken has the form the API mints (norkeel_ and 64 hex characters), so
+// auth status shows its display prefix as it would for a real token.
+const testToken = "norkeel_0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
 
 // fakeAPI is an in-memory Norkeel API with just enough behaviour for the
 // commands: one organization, its clusters, pools and network settings.
@@ -188,25 +190,36 @@ func (f *fakeAPI) serveCluster(w http.ResponseWriter, r *http.Request, c *client
 			items = append(items, *p)
 		}
 		writeJSON(w, 200, client.NodePoolList{Items: items})
-	case len(rest) == 2 && rest[0] == "nodepools" && r.Method == http.MethodPut:
-		for _, p := range f.pools[c.Id] {
-			if p.Id.String() == rest[1] {
-				var req client.UpdateNodePoolRequest
-				_ = json.Unmarshal(body, &req)
-				for dst, src := range map[*int]*int{&p.DesiredNodes: req.DesiredNodes, &p.MinNodes: req.MinNodes, &p.MaxNodes: req.MaxNodes} {
-					if src != nil {
-						*dst = *src
-					}
-				}
-				if p.MinNodes > p.DesiredNodes || p.DesiredNodes > p.MaxNodes {
-					apiError(w, 422, "validation_error", "min_nodes <= desired_nodes <= max_nodes")
-					return
-				}
-				writeJSON(w, 200, p)
-				return
+	case len(rest) == 2 && rest[0] == "nodepools":
+		var p *client.NodePool
+		for _, x := range f.pools[c.Id] {
+			if x.Id.String() == rest[1] {
+				p = x
 			}
 		}
-		apiError(w, 404, "not_found", "pool not found")
+		switch {
+		case p == nil:
+			apiError(w, 404, "not_found", "pool not found")
+		case r.Method == http.MethodGet:
+			writeJSON(w, 200, p)
+		case r.Method == http.MethodPut && p.SuspendedAt != nil:
+			apiError(w, 409, "pool_suspended", "the pool is suspended for an unpaid invoice")
+		case r.Method == http.MethodPut:
+			var req client.UpdateNodePoolRequest
+			_ = json.Unmarshal(body, &req)
+			for dst, src := range map[*int]*int{&p.DesiredNodes: req.DesiredNodes, &p.MinNodes: req.MinNodes, &p.MaxNodes: req.MaxNodes} {
+				if src != nil {
+					*dst = *src
+				}
+			}
+			if p.MinNodes > p.DesiredNodes || p.DesiredNodes > p.MaxNodes {
+				apiError(w, 422, "validation_error", "min_nodes <= desired_nodes <= max_nodes")
+				return
+			}
+			writeJSON(w, 200, p)
+		default:
+			apiError(w, 404, "not_found", "no route "+r.Method+" "+r.URL.Path)
+		}
 	default:
 		apiError(w, 404, "not_found", "no route "+r.URL.Path)
 	}
