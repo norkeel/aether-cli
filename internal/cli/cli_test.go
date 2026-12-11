@@ -1,0 +1,304 @@
+package cli
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/norkeel/aether-cli/internal/client"
+	"github.com/norkeel/aether-cli/internal/config"
+)
+
+func TestAuthLoginSavesTokenAndOnlyOrg(t *testing.T) {
+	h := newHarness(t)
+	h.stdin = testToken + "\n"
+	out, errOut, code := h.run("auth", "login", "--with-token")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if !strings.Contains(out, "Organization: Acme (acme)") {
+		t.Errorf("stdout = %q", out)
+	}
+	path := h.env["NORKEEL_CONFIG"]
+	f, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Token != testToken || f.OrganizationID != h.api.org.Id.String() {
+		t.Errorf("saved %+v", f)
+	}
+	if runtime.GOOS != "windows" {
+		st, _ := os.Stat(path)
+		if st.Mode().Perm() != 0o600 {
+			t.Errorf("settings file mode %04o, want 0600", st.Mode().Perm())
+		}
+	}
+	// The saved token now works without the environment variable.
+	if _, errOut, code := h.run("clusters", "list"); code != 0 {
+		t.Fatalf("clusters list after login: exit %d: %s", code, errOut)
+	}
+}
+
+func TestAuthLoginRejectsBadToken(t *testing.T) {
+	h := newHarness(t)
+	h.stdin = "wrong\n"
+	_, errOut, code := h.run("auth", "login")
+	if code == 0 || !strings.Contains(errOut, "not accepted") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	if _, err := os.Stat(h.env["NORKEEL_CONFIG"]); !os.IsNotExist(err) {
+		t.Errorf("a rejected token was saved")
+	}
+}
+
+func TestNotSignedIn(t *testing.T) {
+	h := newHarness(t)
+	_, errOut, code := h.run("clusters", "list")
+	if code == 0 || !strings.Contains(errOut, "norkeel auth login") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+}
+
+func TestAPIErrorShowsRequestIDAndHint(t *testing.T) {
+	h := newHarness(t)
+	h.env["NORKEEL_API_TOKEN"] = "revoked"
+	_, errOut, code := h.run("regions")
+	if code == 0 || !strings.Contains(errOut, "request id: req-123") || !strings.Contains(errOut, "expired or revoked") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+}
+
+func TestVersionsNeedNoToken(t *testing.T) {
+	h := newHarness(t)
+	out, errOut, code := h.run("versions")
+	if code != 0 || !strings.Contains(out, "1.33.4") {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
+	}
+}
+
+func TestClustersListJSON(t *testing.T) {
+	h := newHarness(t).signedIn()
+	h.api.addCluster("web", false)
+	out, errOut, code := h.run("clusters", "list", "-o", "json")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	var cs []client.Cluster
+	if err := json.Unmarshal([]byte(out), &cs); err != nil || len(cs) != 1 || cs[0].Name != "web" {
+		t.Fatalf("json = %q (%v)", out, err)
+	}
+}
+
+func TestClustersGetByName(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", true)
+	out, _, code := h.run("clusters", "get", "web")
+	if code != 0 || !strings.Contains(out, c.Id.String()) || !strings.Contains(out, "public") {
+		t.Fatalf("exit %d, stdout %q", code, out)
+	}
+	if _, errOut, code := h.run("clusters", "get", "nope"); code == 0 || !strings.Contains(errOut, `no cluster named "nope"`) {
+		t.Fatalf("missing cluster: exit %d, stderr %q", code, errOut)
+	}
+}
+
+func TestClustersCreateWait(t *testing.T) {
+	h := newHarness(t).signedIn()
+	out, errOut, code := h.run("clusters", "create", "api", "--region", "hel1", "--version", "1.33", "--wait")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if !strings.Contains(errOut, "cluster api: running") || !strings.Contains(out, "running") {
+		t.Errorf("stdout %q, stderr %q", out, errOut)
+	}
+	var req client.CreateClusterRequest
+	_ = json.Unmarshal(h.api.bodies["POST /api/v1/organizations/"+h.api.org.Id.String()+"/clusters"], &req)
+	if req.PublicEndpoint != nil || req.Plan != nil {
+		t.Errorf("create sent public_endpoint/plan unasked: %+v", req)
+	}
+}
+
+func TestClustersDeleteNeedsConfirmation(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+
+	_, errOut, code := h.run("clusters", "delete", "web")
+	if code == 0 || !strings.Contains(errOut, "--yes") || h.api.clusters[c.Id].Status != client.ClusterStatusRunning {
+		t.Fatalf("delete without --yes and without a terminal: exit %d, stderr %q", code, errOut)
+	}
+
+	h.terminal, h.stdin = true, "wrong\n"
+	if _, errOut, code := h.run("clusters", "delete", "web"); code == 0 || !strings.Contains(errOut, "did not match") {
+		t.Fatalf("wrong name typed: exit %d, stderr %q", code, errOut)
+	}
+
+	h.stdin = "web\n"
+	if _, errOut, code := h.run("clusters", "delete", "web", "--wait"); code != 0 || !strings.Contains(errOut, "deleted") {
+		t.Fatalf("typed name: exit %d, stderr %q", code, errOut)
+	}
+	if _, ok := h.api.clusters[c.Id]; ok {
+		t.Errorf("cluster still present")
+	}
+}
+
+func TestNetworkAllowRemoveKeepsRateLimit(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+
+	if _, errOut, code := h.run("network", "allow", "web", "203.0.113.7", "10.0.0.1/8"); code != 0 {
+		t.Fatalf("allow: exit %d: %s", code, errOut)
+	}
+	n := h.api.networks[c.Id]
+	if got := strings.Join(n.AuthorizedCidrs, ","); got != "203.0.113.7/32,10.0.0.0/8" {
+		t.Errorf("cidrs = %s", got)
+	}
+	if n.ApiServerRateLimit == nil || n.ApiServerRateLimit.Burst != 20 {
+		t.Errorf("rate limit lost: %+v", n.ApiServerRateLimit)
+	}
+
+	if _, errOut, code := h.run("network", "remove", "web", "10.0.0.0/8"); code != 0 {
+		t.Fatalf("remove: exit %d: %s", code, errOut)
+	}
+	// Removing the last entry would open the API to everyone.
+	if _, errOut, code := h.run("network", "remove", "web", "203.0.113.7/32"); code == 0 || !strings.Contains(errOut, "--allow-any") {
+		t.Fatalf("remove last: exit %d, stderr %q", code, errOut)
+	}
+	if len(h.api.networks[c.Id].AuthorizedCidrs) != 1 {
+		t.Errorf("last entry was removed without --allow-any")
+	}
+	if _, errOut, code := h.run("network", "allow", "web", "not-an-ip"); code == 0 || !strings.Contains(errOut, "neither a CIDR") {
+		t.Fatalf("bad cidr: exit %d, stderr %q", code, errOut)
+	}
+}
+
+func TestKubeconfigPrivateGoesThroughAPI(t *testing.T) {
+	h := newHarness(t).signedIn()
+	h.api.addCluster("priv", false)
+	h.api.addCluster("pub", true)
+
+	out, _, code := h.run("kubeconfig", "pub")
+	if code != 0 || !strings.Contains(out, "# admin") {
+		t.Fatalf("public: exit %d, stdout %q", code, out)
+	}
+	out, _, code = h.run("kubeconfig", "pub", "--via-api")
+	if code != 0 || !strings.Contains(out, "# proxy") {
+		t.Fatalf("public --via-api: exit %d, stdout %q", code, out)
+	}
+
+	path := filepath.Join(t.TempDir(), "kc.yaml")
+	_, errOut, code := h.run("kubeconfig", "priv", "-f", path)
+	if code != 0 || !strings.Contains(errOut, "tok-1") {
+		t.Fatalf("private: exit %d, stderr %q", code, errOut)
+	}
+	b, _ := os.ReadFile(path)
+	if !strings.Contains(string(b), "# proxy") {
+		t.Errorf("file = %q", b)
+	}
+	if runtime.GOOS != "windows" {
+		st, _ := os.Stat(path)
+		if st.Mode().Perm() != 0o600 {
+			t.Errorf("kubeconfig mode %04o, want 0600", st.Mode().Perm())
+		}
+	}
+}
+
+func TestNodePoolScaleFixedPoolMovesRange(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	fixed := h.api.addPool(c, "default", 2, 2, 2)
+	auto := h.api.addPool(c, "burst", 1, 2, 5)
+
+	if _, errOut, code := h.run("nodepools", "scale", "default", "-c", "web", "--nodes", "4"); code != 0 {
+		t.Fatalf("fixed: exit %d: %s", code, errOut)
+	}
+	if fixed.MinNodes != 4 || fixed.DesiredNodes != 4 || fixed.MaxNodes != 4 {
+		t.Errorf("fixed pool = %d/%d/%d, want 4/4/4", fixed.MinNodes, fixed.DesiredNodes, fixed.MaxNodes)
+	}
+	if _, errOut, code := h.run("nodepools", "scale", "burst", "-c", "web", "--nodes", "3"); code != 0 {
+		t.Fatalf("autoscaling: exit %d: %s", code, errOut)
+	}
+	if auto.MinNodes != 1 || auto.DesiredNodes != 3 || auto.MaxNodes != 5 {
+		t.Errorf("autoscaling pool = %d/%d/%d, want 1/3/5", auto.MinNodes, auto.DesiredNodes, auto.MaxNodes)
+	}
+	if _, errOut, code := h.run("nodepools", "scale", "burst", "-c", "web"); code == 0 || !strings.Contains(errOut, "min-nodes") {
+		t.Fatalf("no count: exit %d, stderr %q", code, errOut)
+	}
+	if _, errOut, code := h.run("nodepools", "list"); code == 0 || !strings.Contains(errOut, "cluster") {
+		t.Fatalf("no --cluster: exit %d, stderr %q", code, errOut)
+	}
+}
+
+func TestParseTaint(t *testing.T) {
+	for in, want := range map[string]string{
+		"dedicated=gpu:NoSchedule":   "dedicated=gpu:NoSchedule",
+		"example.com/spot:NoExecute": "example.com/spot:NoExecute",
+		"k=a:b:PreferNoSchedule":     "k=a:b:PreferNoSchedule",
+		"example.com/x=y:NoSchedule": "example.com/x=y:NoSchedule",
+		"empty=:NoSchedule":          "empty=:NoSchedule",
+	} {
+		got, err := parseTaint(in)
+		if err != nil || formatTaint(got) != want {
+			t.Errorf("parseTaint(%q) = %q, %v", in, formatTaint(got), err)
+		}
+	}
+	for _, in := range []string{"novalue", "k=v:Sometimes", ":NoSchedule"} {
+		if _, err := parseTaint(in); err == nil {
+			t.Errorf("parseTaint(%q) accepted", in)
+		}
+	}
+}
+
+func TestOutputFormatValidated(t *testing.T) {
+	h := newHarness(t).signedIn()
+	if _, errOut, code := h.run("regions", "-o", "xml"); code == 0 || !strings.Contains(errOut, "--output") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+}
+
+func TestAuthStatusWithOrgID(t *testing.T) {
+	h := newHarness(t).signedIn()
+	h.env["NORKEEL_ORGANIZATION_ID"] = h.api.org.Id.String()
+	out, errOut, code := h.run("auth", "status")
+	if code != 0 || !strings.Contains(out, "Acme (acme") || strings.Contains(out, testToken) {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
+	}
+	out, _, code = h.run("auth", "status", "-o", "json")
+	var st map[string]any
+	if code != 0 || json.Unmarshal([]byte(out), &st) != nil || st["organization"] == nil {
+		t.Fatalf("json status: exit %d, %q", code, out)
+	}
+}
+
+func TestSavedTokenStaysWithItsEndpoint(t *testing.T) {
+	h := newHarness(t)
+	h.stdin = testToken + "\n"
+	if _, errOut, code := h.run("auth", "login", "--with-token"); code != 0 {
+		t.Fatalf("login: exit %d: %s", code, errOut)
+	}
+	// Another endpoint must not receive the saved token.
+	other := newFakeAPI(t)
+	h.env["NORKEEL_ENDPOINT"] = other.srv.URL
+	_, errOut, code := h.run("clusters", "list")
+	if code == 0 || !strings.Contains(errOut, "the saved token is for "+h.api.srv.URL) {
+		t.Fatalf("other endpoint: exit %d, stderr %q", code, errOut)
+	}
+	if other.requests != 0 {
+		t.Errorf("requests reached the other endpoint")
+	}
+}
+
+func TestVersionReached(t *testing.T) {
+	for _, c := range []struct {
+		observed, target string
+		want             bool
+	}{
+		{"v1.34.2", "1.34", true}, {"1.34.2", "1.34.2", true}, {"v1.33.9", "1.34", false},
+		{"v1.340.0", "1.34", false}, {"", "1.34", false},
+	} {
+		if got := versionReached(c.observed, c.target); got != c.want {
+			t.Errorf("versionReached(%q, %q) = %v", c.observed, c.target, got)
+		}
+	}
+}
