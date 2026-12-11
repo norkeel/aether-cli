@@ -26,13 +26,16 @@ IPv6 form (::ffff:10.0.0.1, ::ffff:10.0.0.0/120) as the IPv4 network it
 spells (10.0.0.1/32, 10.0.0.0/24), and refuse a mapped prefix of /96 or
 shorter. remove takes an entry as  show  lists it: removing 10.0.0.1 also
 drops a stored ::ffff:10.0.0.1, while removing ::ffff:10.0.0.1 drops only
-that entry; an entry stored in a form that is no CIDR is removed by its exact
-text. 0.0.0.0, :: and any network inside 0.0.0.0/8 are refused: they match
-no client.
+that entry; an entry stored in a form that is no CIDR is removed by its text,
+ignoring surrounding spaces. 0.0.0.0, :: and any network inside 0.0.0.0/8 are
+refused by allow and set: they match no client. So is an IPv4-compatible
+address (::10.0.0.1): give the IPv4 form.
 
-allow and set refuse 0.0.0.0/0 and ::/0 without --allow-any, as they open
-the API to every IPv4 or IPv6 address, and warn about any other IPv4 network
-shorter than /8 or IPv6 network shorter than /16.`,
+Without --allow-any, allow and set refuse a change that opens the API to
+every IPv4 or IPv6 address the cluster does not already admit: adding
+0.0.0.0/0 or ::/0, or networks that together cover a whole family
+(0.0.0.0/1 and 128.0.0.0/1). They warn about any other IPv4 network shorter
+than /8 or IPv6 network shorter than /16.`,
 	}
 	cmd.AddCommand(a.networkShowCmd(), a.networkAllowCmd(), a.networkRemoveCmd(), a.networkSetCmd())
 	return cmd
@@ -83,11 +86,12 @@ func (a *app) warnBroad(add []netip.Prefix) {
 	}
 }
 
-// opensToAll says how the change would open the API to every address that
-// cur does not already admit: by leaving next empty where cur is not, or by
-// adding a /0 (0.0.0.0/0 or ::/0). It returns "" when nothing new opens.
+// opensToAll says how next would open the API to every address of a family
+// that cur does not already admit: by being empty where cur is not, or by
+// holding networks that together cover all of IPv4 or IPv6 (a /0, or halves
+// such as 0.0.0.0/1 and 128.0.0.0/1). It returns "" when nothing new opens.
 // updateNetwork refuses such a change without --allow-any.
-func opensToAll(cur, next []string, add []netip.Prefix) string {
+func opensToAll(cur, next []string) string {
 	if len(cur) == 0 {
 		// An empty list already admits every address: next can only narrow it.
 		return ""
@@ -95,12 +99,63 @@ func opensToAll(cur, next []string, add []netip.Prefix) string {
 	if len(next) == 0 {
 		return "leaves no authorized networks, which opens the API to every address"
 	}
-	for _, p := range add {
-		if p.Bits() == 0 {
-			return fmt.Sprintf("adds %s, which opens the API to every %s address", p, family(p))
+	curP, nextP := prefixes(cur), prefixes(next)
+	for _, all := range []netip.Prefix{allIPv4, allIPv6} {
+		if !covers(nextP, all) || covers(curP, all) {
+			continue
 		}
+		if slices.Contains(nextP, all) {
+			return fmt.Sprintf("adds %s, which opens the API to every %s address", all, family(all))
+		}
+		return fmt.Sprintf("adds networks that together cover every %s address (%s), which opens the API to all of them", family(all), all)
 	}
 	return ""
+}
+
+var (
+	allIPv4 = netip.MustParsePrefix("0.0.0.0/0")
+	allIPv6 = netip.MustParsePrefix("::/0")
+)
+
+// prefixes parses the entries of list that parse, masked.
+func prefixes(list []string) []netip.Prefix {
+	var out []netip.Prefix
+	for _, s := range list {
+		if p, err := parsePrefix(s); err == nil {
+			out = append(out, p.Masked())
+		}
+	}
+	return out
+}
+
+// covers reports whether ps together hold every address of t, which must be
+// masked. It splits t in halves only where a longer prefix lies inside it, so
+// the work grows with len(ps) and the prefix lengths, not the address space.
+func covers(ps []netip.Prefix, t netip.Prefix) bool {
+	inside := false
+	for _, p := range ps {
+		// Contains is false across address families.
+		switch {
+		case p.Bits() <= t.Bits() && p.Contains(t.Addr()):
+			return true
+		case p.Bits() > t.Bits() && t.Contains(p.Addr()):
+			inside = true
+		}
+	}
+	if !inside {
+		return false
+	}
+	lo, hi := halves(t)
+	return covers(ps, lo) && covers(ps, hi)
+}
+
+// halves splits the masked prefix t into its two prefixes one bit longer.
+func halves(t netip.Prefix) (netip.Prefix, netip.Prefix) {
+	b := t.Bits()
+	a := t.Addr().AsSlice()
+	a[b/8] |= 0x80 >> (b % 8)
+	hi, _ := netip.AddrFromSlice(a)
+	return netip.PrefixFrom(t.Addr(), b+1), netip.PrefixFrom(hi, b+1)
 }
 
 // broadNetwork reports whether p is an IPv4 network shorter than /8 or an
@@ -152,23 +207,25 @@ func parseCIDR(s string) (string, error) {
 		if p.Bits() <= 96 {
 			msg := fmt.Sprintf("%q is an IPv4-mapped address with a /%d prefix, which as IPv6 is the network %s, not an IPv4 network; give the IPv4 network instead", strings.TrimSpace(s), p.Bits(), p.Masked())
 			// Suggest the network the IPv4 length names, or the bare address
-			// for a longer one, but never one the CLI would itself warn
-			// about or refuse.
-			example := netip.PrefixFrom(ip.Unmap(), min(p.Bits(), 32)).Masked()
+			// for a longer one.
 			if p.Bits() > 32 {
-				example = netip.PrefixFrom(ip.Unmap(), 32)
+				example := netip.PrefixFrom(ip.Unmap(), 32)
+				return "", refusal(msg, example, example.Addr())
 			}
-			if broadNetwork(example) || matchesNoClient(example) {
-				return "", errors.New(msg)
-			}
-			if p.Bits() > 32 {
-				return "", fmt.Errorf("%s, such as %s", msg, example.Addr())
-			}
-			return "", fmt.Errorf("%s, such as %s", msg, example)
+			example := netip.PrefixFrom(ip.Unmap(), p.Bits()).Masked()
+			return "", refusal(msg, example, example)
 		}
-		p = netip.PrefixFrom(ip.Unmap(), p.Bits()-96)
 	}
-	p = p.Masked()
+	p, _ = unmapPrefix(p)
+	if ip := p.Addr(); ip.Is6() && p.Bits() >= 96 && ipv4Compatible.Contains(ip) && !(p.IsSingleIP() && (ip.IsUnspecified() || ip.IsLoopback())) {
+		// ::10.0.0.1 is the deprecated IPv4-compatible form: the API stores
+		// it as the IPv6 address ::a00:1, which no client connects from.
+		// :: and ::1 are not IPv4-compatible (RFC 4291 2.5.5.1).
+		msg := fmt.Sprintf("%q is an IPv4-compatible IPv6 address, which matches no client; give the IPv4 form instead", strings.TrimSpace(s))
+		b := ip.As16()
+		example := netip.PrefixFrom(netip.AddrFrom4([4]byte(b[12:])), p.Bits()-96)
+		return "", refusal(msg, example, example)
+	}
 	switch {
 	case p.Addr().IsUnspecified() && p.IsSingleIP():
 		// Someone who typed 0.0.0.0 or :: most likely meant every address.
@@ -179,9 +236,33 @@ func parseCIDR(s string) (string, error) {
 	return p.String(), nil
 }
 
+// unmapPrefix turns an IPv4-mapped prefix longer than /96 into the IPv4
+// network it spells, masked, and reports whether it did. Anything else comes
+// back masked and unchanged.
+func unmapPrefix(p netip.Prefix) (netip.Prefix, bool) {
+	if ip := p.Addr(); ip.Is4In6() && p.Bits() > 96 {
+		return netip.PrefixFrom(ip.Unmap(), p.Bits()-96).Masked(), true
+	}
+	return p.Masked(), false
+}
+
+// refusal is the error msg, ending in a suggestion to give shown (example,
+// or its address) instead, unless example is a network the CLI would itself
+// warn about or refuse.
+func refusal(msg string, example netip.Prefix, shown fmt.Stringer) error {
+	if broadNetwork(example) || matchesNoClient(example) {
+		return errors.New(msg)
+	}
+	return fmt.Errorf("%s, such as %s", msg, shown)
+}
+
 // thisNetwork is 0.0.0.0/8 (RFC 1122 "this network"): no client connects from
 // it.
 var thisNetwork = netip.MustParsePrefix("0.0.0.0/8")
+
+// ipv4Compatible is ::/96, where the deprecated IPv4-compatible addresses
+// (::a.b.c.d) live.
+var ipv4Compatible = netip.MustParsePrefix("::/96")
 
 // matchesNoClient reports whether every address of p is one no client
 // connects from: a network inside 0.0.0.0/8, or ::/128.
@@ -255,13 +336,18 @@ func (a *app) updateNetwork(cmd *cobra.Command, ref string, allowAny bool, edit 
 		return err
 	}
 	add := added(cur.AuthorizedCidrs, next)
-	if why := opensToAll(cur.AuthorizedCidrs, next, add); why != "" && !allowAny {
+	why := opensToAll(cur.AuthorizedCidrs, next)
+	if why != "" && !allowAny {
 		return fmt.Errorf("this change to cluster %s %s; pass --allow-any if that is what you want", cl.Name, why)
 	}
-	a.warnBroad(add)
 	if sameCIDRSet(next, cur.AuthorizedCidrs) {
 		fmt.Fprintln(a.errOut, "No change.")
 		return a.printNetwork(*cur)
+	}
+	if why == "" {
+		// A change that opens a whole family was confirmed with
+		// --allow-any: warning about its parts would only repeat that.
+		a.warnBroad(add)
 	}
 	u, err := c.UpsertClusterNetworkWithResponse(ctx, org, cl.Id, client.UpsertClusterNetworkRequest{
 		AuthorizedCidrs:    next,
@@ -349,9 +435,15 @@ func (a *app) networkRemoveCmd() *cobra.Command {
 					if slices.Contains(drop, canonicalCIDR(c)) {
 						return true
 					}
-					// Removing 10.0.0.1 also drops a dead ::ffff:10.0.0.1.
-					k, err := parseCIDR(c)
-					return err == nil && slices.Contains(drop, k)
+					// Removing 10.0.0.1 also drops a dead ::ffff:10.0.0.1. Unmapped
+					// here rather than by parseCIDR, whose refusals (0.0.0.0/8, the
+					// unspecified address) are for input, not for stored entries.
+					p, err := parsePrefix(c)
+					if err != nil {
+						return false
+					}
+					u, ok := unmapPrefix(p)
+					return ok && slices.Contains(drop, u.String())
 				}), nil
 			})
 		},

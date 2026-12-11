@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -623,6 +624,28 @@ func TestRemoveUnparsableStoredEntry(t *testing.T) {
 	}
 }
 
+// remove of an IPv4 network in 0.0.0.0/8, which allow refuses, still drops a
+// stored mapped entry that unmaps to it, as for any other network.
+func TestRemoveThisNetworkDropsStoredMapped(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	for _, tc := range []struct {
+		stored []string
+		remove string
+	}{
+		{[]string{"::ffff:0.0.0.0", "0.0.0.0/32", "192.0.2.0/24"}, "0.0.0.0"},
+		{[]string{"::ffff:0.1.2.0/120", "0.1.2.0/24", "192.0.2.0/24"}, "0.1.2.0/24"},
+	} {
+		h.api.networks[c.Id].AuthorizedCidrs = slices.Clone(tc.stored)
+		if _, errOut, code := h.run("network", "remove", "web", tc.remove); code != 0 {
+			t.Fatalf("remove %s from %v: exit %d: %s", tc.remove, tc.stored, code, errOut)
+		}
+		if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, []string{"192.0.2.0/24"}) {
+			t.Errorf("remove %s from %v: stored %v", tc.remove, tc.stored, got)
+		}
+	}
+}
+
 // A refusal never suggests a network in 0.0.0.0/8, which matches no client.
 func TestMappedRefusalNeverSuggestsThisNetwork(t *testing.T) {
 	for _, in := range []string{"::ffff:0:0/96", "::ffff:0.1.2.3/24", "::ffff:0.1.2.3/64"} {
@@ -686,5 +709,89 @@ func TestThisNetworkInputIsRefused(t *testing.T) {
 		if _, err := parseCIDR(in); err != nil {
 			t.Errorf("parseCIDR(%q) err = %v", in, err)
 		}
+	}
+}
+
+// Networks that together cover a whole family open the API as a /0 does, so
+// they need --allow-any too; a cluster already covered needs no flag.
+func TestCoveringHalvesNeedAllowAny(t *testing.T) {
+	for _, args := range [][]string{
+		{"network", "allow", "web", "0.0.0.0/1", "128.0.0.0/1"},
+		{"network", "allow", "web", "::/1", "8000::/1"},
+		{"network", "set", "web", "0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/1"},
+	} {
+		h := newHarness(t).signedIn()
+		c := h.api.addCluster("web", false)
+		h.api.networks[c.Id].AuthorizedCidrs = []string{"10.0.0.0/8"}
+		_, errOut, code := h.run(args...)
+		if code == 0 || !strings.Contains(errOut, "together cover every") || strings.Contains(errOut, "Warning:") {
+			t.Errorf("%v: exit %d, stderr %q", args, code, errOut)
+		}
+		if b := h.api.body("PUT", "/clusters/"+c.Id.String()+"/network"); b != nil {
+			t.Errorf("%v: sent %s", args, b)
+		}
+		if _, errOut, code := h.run(append(args, "--allow-any")...); code != 0 {
+			t.Errorf("%v --allow-any: exit %d, stderr %q", args, code, errOut)
+		}
+	}
+	// One half short of the whole family is only warned about.
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.networks[c.Id].AuthorizedCidrs = []string{"10.0.0.0/8"}
+	if _, errOut, code := h.run("network", "allow", "web", "0.0.0.0/1", "128.0.0.0/2"); code != 0 {
+		t.Errorf("partial cover: exit %d, stderr %q", code, errOut)
+	}
+	// Already covered: adding a further half opens nothing new.
+	if _, errOut, code := h.run("network", "allow", "web", "192.0.0.0/2", "--allow-any"); code != 0 {
+		t.Fatalf("cover with flag: exit %d, stderr %q", code, errOut)
+	}
+	if _, errOut, code := h.run("network", "allow", "web", "203.0.113.0/24"); code != 0 {
+		t.Errorf("already covered: exit %d, stderr %q", code, errOut)
+	}
+}
+
+func TestCovers(t *testing.T) {
+	ps := func(ss ...string) []netip.Prefix {
+		var out []netip.Prefix
+		for _, s := range ss {
+			out = append(out, netip.MustParsePrefix(s))
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		in   []netip.Prefix
+		want bool
+	}{
+		{ps("0.0.0.0/0"), true},
+		{ps("0.0.0.0/1", "128.0.0.0/1"), true},
+		{ps("0.0.0.0/1", "128.0.0.0/2", "192.0.0.0/3", "224.0.0.0/3"), true},
+		{ps("0.0.0.0/1", "128.0.0.0/2", "192.0.0.0/3"), false},
+		{ps("0.0.0.0/1", "::/1", "8000::/1"), false},
+		{ps("10.0.0.0/8"), false},
+	} {
+		if got := covers(tc.in, allIPv4); got != tc.want {
+			t.Errorf("covers(%v, 0.0.0.0/0) = %v", tc.in, got)
+		}
+	}
+	if !covers(ps("::/1", "8000::/1"), allIPv6) || covers(ps("::/1", "8000::/2"), allIPv6) {
+		t.Error("IPv6 halves")
+	}
+}
+
+// ::a.b.c.d (IPv4-compatible) is stored as an IPv6 address no client uses:
+// it is refused with the IPv4 form as the hint. :: and ::1 are not of it.
+func TestIPv4CompatibleIsRefused(t *testing.T) {
+	for in, hint := range map[string]string{
+		"::10.0.0.1":     "such as 10.0.0.1/32",
+		"::10.0.0.0/120": "such as 10.0.0.0/24",
+		"::0.1.2.3":      "",
+	} {
+		_, err := parseCIDR(in)
+		if err == nil || !strings.Contains(err.Error(), "IPv4-compatible") || hint != "" && !strings.HasSuffix(err.Error(), hint) || hint == "" && strings.Contains(err.Error(), "such as") {
+			t.Errorf("parseCIDR(%q) err = %v", in, err)
+		}
+	}
+	if got, err := parseCIDR("::1"); err != nil || got != "::1/128" {
+		t.Errorf("::1 = %q, %v", got, err)
 	}
 }
