@@ -873,3 +873,90 @@ func TestOpensBothFamiliesAndWarnsOtherFamily(t *testing.T) {
 		t.Errorf("other family: exit %d, stderr %q", code, errOut)
 	}
 }
+
+// Every sibling prefix on the way down to ::/96 together covers all of IPv6
+// that a client connects from, as parseCIDR refuses ::/96 itself: such a
+// change needs --allow-any.
+func TestIPv6CoverAllButIPv4CompatibleNeedsAllowAny(t *testing.T) {
+	var next []string
+	for b := 1; b <= 96; b++ {
+		var a [16]byte
+		a[(b-1)/8] = 0x80 >> ((b - 1) % 8)
+		next = append(next, netip.PrefixFrom(netip.AddrFrom16(a), b).String())
+	}
+	cur := []string{"10.0.0.0/8"}
+	if why := opensToAll(cur, next); !strings.Contains(why, "every IPv6 address") {
+		t.Errorf("opensToAll = %q", why)
+	}
+	if why := opensToAll(cur, next[1:]); why != "" {
+		t.Errorf("without ::/1's sibling: opensToAll = %q", why)
+	}
+}
+
+// Stored entries the API's validation rejects (a bare address, padding) are
+// written back in masked form: set repairs them even when the networks are
+// the same, and allow and remove carry the repaired form.
+func TestLegacyStoredEntriesAreRepaired(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"network", "set", "web", "192.0.2.1", "10.0.0.0/8"}, []string{"192.0.2.1/32", "10.0.0.0/8"}},
+		{[]string{"network", "allow", "web", "203.0.113.0/24"}, []string{"192.0.2.1/32", "10.0.0.0/8", "203.0.113.0/24"}},
+		{[]string{"network", "allow", "web", "192.0.2.1"}, []string{"192.0.2.1/32", "10.0.0.0/8"}},
+		{[]string{"network", "remove", "web", "192.0.2.1"}, []string{"10.0.0.0/8"}},
+	} {
+		h := newHarness(t).signedIn()
+		c := h.api.addCluster("web", false)
+		h.api.networks[c.Id].AuthorizedCidrs = []string{"192.0.2.1", " 10.0.0.0/8 "}
+		_, errOut, code := h.run(tc.args...)
+		if code != 0 || strings.Contains(errOut, "No change.") {
+			t.Errorf("%v: exit %d, stderr %q", tc.args, code, errOut)
+			continue
+		}
+		if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, tc.want) {
+			t.Errorf("%v: stored %v, want %v", tc.args, got, tc.want)
+		}
+		if tc.args[1] != "remove" && !strings.Contains(errOut, `rewrote the stored entry "192.0.2.1" as 192.0.2.1/32`) {
+			t.Errorf("%v: stderr %q", tc.args, errOut)
+		}
+	}
+	// A list the API accepts as stored is still no change.
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.networks[c.Id].AuthorizedCidrs = []string{"10.0.0.1/8"}
+	if _, errOut, code := h.run("network", "set", "web", "10.0.0.0/8"); code != 0 || !strings.Contains(errOut, "No change.") {
+		t.Errorf("valid list: exit %d, stderr %q", code, errOut)
+	}
+}
+
+// A list that also keeps an entry no repair fixes is refused by the API on
+// any write, so an edit that changes no network sends nothing, as before.
+func TestNoRepairOnlyWriteWithUnrepairableEntry(t *testing.T) {
+	for _, args := range [][]string{
+		{"network", "allow", "web", "192.0.2.1"},
+		{"network", "remove", "web", "203.0.113.0/24"},
+	} {
+		h := newHarness(t).signedIn()
+		c := h.api.addCluster("web", false)
+		h.api.networks[c.Id].AuthorizedCidrs = []string{"192.0.2.1", "office-vpn", "192.0.2.1"}
+		_, errOut, code := h.run(args...)
+		if code != 0 || !strings.Contains(errOut, "No change.") {
+			t.Errorf("%v: exit %d, stderr %q", args, code, errOut)
+		}
+		if b := h.api.body("PUT", "/clusters/"+c.Id.String()+"/network"); b != nil {
+			t.Errorf("%v: sent %s", args, b)
+		}
+	}
+}
+
+// A zone holding a slash is a CIDR with a zone: it is refused, not read as a
+// single host, and a stored one is not "repaired" into one.
+func TestZonedCIDRIsNoNetwork(t *testing.T) {
+	if got, err := parseCIDR("2001:db8::%x/32"); err == nil {
+		t.Errorf("parseCIDR = %q, want an error", got)
+	}
+	if out, repaired := repairStored([]string{"2001:db8::%x/32"}); len(repaired) != 0 || !slices.Equal(out, []string{"2001:db8::%x/32"}) {
+		t.Errorf("repairStored = %v, %v", out, repaired)
+	}
+}

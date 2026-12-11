@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -27,7 +28,9 @@ spells (10.0.0.1/32, 10.0.0.0/24), and refuse a mapped prefix of /96 or
 shorter. remove takes an entry as  show  lists it: removing 10.0.0.1 also
 drops a stored ::ffff:10.0.0.1, while removing ::ffff:10.0.0.1 drops only
 that entry; an entry stored in a form that is no CIDR is removed by its text,
-ignoring surrounding spaces. 0.0.0.0, :: and any network inside 0.0.0.0/8 are
+ignoring surrounding spaces. A stored entry the API now refuses but that reads
+as a network (a bare address, surrounding spaces) is rewritten in CIDR form by
+any allow, remove or set that writes the list. 0.0.0.0, :: and any network inside 0.0.0.0/8 are
 refused by allow and set: they match no client. So is an IPv4-compatible
 address (::10.0.0.1): give the IPv4 form.
 
@@ -130,11 +133,47 @@ var (
 )
 
 // noClient holds, for each whole family, the networks no client connects
-// from and that allow and set never write: 0.0.0.0/8, and the IPv4-mapped
-// ::ffff:0:0/96, as the API unmaps client addresses before matching them.
+// from and that allow and set never write: 0.0.0.0/8; the IPv4-mapped
+// ::ffff:0:0/96, as the API unmaps client addresses before matching them; and
+// the IPv4-compatible ::/96 (its ::1 alone is accepted, and admits no remote
+// client).
 var noClient = map[netip.Prefix][]netip.Prefix{
 	allIPv4: {thisNetwork},
-	allIPv6: {netip.MustParsePrefix("::ffff:0:0/96")},
+	allIPv6: {ipv4Mapped, ipv4Compatible},
+}
+
+// repairStored returns the stored list with each entry the API's own
+// validation (net.ParseCIDR) rejects but that still reads as a network, such
+// as a bare "192.0.2.1" or a padded " 10.0.0.0/8 ", in its masked form, once
+// each. Writing such an entry back unchanged is refused with 422, so every
+// write carries the repaired form. repaired pairs each rewritten entry with
+// its new form.
+func repairStored(stored []string) (out []string, repaired [][2]string) {
+	out = make([]string, 0, len(stored))
+	for _, s := range stored {
+		if apiRejects(s) {
+			if _, err := parsePrefix(s); err == nil {
+				k := canonicalCIDR(s)
+				if !slices.Contains(out, k) {
+					// An entry whose repaired form the list already holds is
+					// merged into it, not rewritten.
+					repaired = append(repaired, [2]string{s, k})
+				}
+				s = k
+			}
+		}
+		if !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out, repaired
+}
+
+// apiRejects reports whether the API's validation (net.ParseCIDR) refuses
+// the entry s.
+func apiRejects(s string) bool {
+	_, _, err := net.ParseCIDR(s)
+	return err != nil
 }
 
 // prefixes parses the entries of list that parse, masked.
@@ -201,8 +240,11 @@ func parsePrefix(s string) (netip.Prefix, error) {
 	if p, err := netip.ParsePrefix(s); err == nil {
 		return p, nil
 	}
+	// ParseAddr reads everything after % as an IPv6 zone, so "2001:db8::%x/32"
+	// would come back as the single host 2001:db8::/128: a zone holding a slash
+	// is a CIDR with a zone, which is no network.
 	ip, err := netip.ParseAddr(s)
-	if err != nil {
+	if err != nil || strings.Contains(ip.Zone(), "/") {
 		return netip.Prefix{}, fmt.Errorf("%q is neither a CIDR nor an IP address", s)
 	}
 	return netip.PrefixFrom(ip, ip.BitLen()), nil
@@ -288,6 +330,9 @@ func refusal(msg string, example netip.Prefix, shown fmt.Stringer) error {
 // it.
 var thisNetwork = netip.MustParsePrefix("0.0.0.0/8")
 
+// ipv4Mapped is ::ffff:0:0/96, where the IPv4-mapped addresses live.
+var ipv4Mapped = netip.MustParsePrefix("::ffff:0:0/96")
+
 // ipv4Compatible is ::/96, where the deprecated IPv4-compatible addresses
 // (::a.b.c.d) live.
 var ipv4Compatible = netip.MustParsePrefix("::/96")
@@ -329,6 +374,20 @@ func sameCIDRSet(a, b []string) bool {
 	return slices.Equal(norm(a), norm(b))
 }
 
+// sameNetworks reports whether two allowlists hold the same networks, as
+// sameCIDRSet compares them but with duplicates ignored.
+func sameNetworks(a, b []string) bool {
+	norm := func(in []string) []string {
+		out := make([]string, len(in))
+		for i, s := range in {
+			out[i] = canonicalCIDR(s)
+		}
+		slices.Sort(out)
+		return slices.Compact(out)
+	}
+	return slices.Equal(norm(a), norm(b))
+}
+
 func (a *app) printNetwork(n client.ClusterNetwork) error {
 	return a.printObject(n, func() [][2]string { return networkFields(n) })
 }
@@ -359,7 +418,8 @@ func (a *app) updateNetwork(cmd *cobra.Command, ref string, allowAny bool, edit 
 		return err
 	}
 	cur := r.JSON200
-	next, err := edit(slices.Clone(cur.AuthorizedCidrs))
+	work, repaired := repairStored(cur.AuthorizedCidrs)
+	next, err := edit(work)
 	if err != nil {
 		return err
 	}
@@ -368,7 +428,16 @@ func (a *app) updateNetwork(cmd *cobra.Command, ref string, allowAny bool, edit 
 	if why != "" && !allowAny {
 		return fmt.Errorf("this change to cluster %s %s; pass --allow-any if that is what you want", cl.Name, why)
 	}
-	if sameCIDRSet(next, cur.AuthorizedCidrs) {
+	// A list holding an entry to repair is written even when it means the
+	// same networks: the repair is the change.
+	same := len(repaired) == 0 && sameCIDRSet(next, cur.AuthorizedCidrs)
+	if !same && slices.ContainsFunc(next, apiRejects) {
+		// next keeps a stored entry the API refuses and no repair fixes, so
+		// any write fails: one that would only repair or de-duplicate the
+		// list must not turn a no-op into that failure.
+		same = sameNetworks(next, cur.AuthorizedCidrs)
+	}
+	if same {
 		fmt.Fprintln(a.errOut, "No change.")
 		return a.printNetwork(*cur)
 	}
@@ -392,6 +461,12 @@ func (a *app) updateNetwork(cmd *cobra.Command, ref string, allowAny bool, edit 
 	})
 	if err := check(u, err, 200); err != nil {
 		return err
+	}
+	// Noted once the write succeeded: a refused write rewrote nothing.
+	for _, rp := range repaired {
+		if slices.Contains(next, rp[1]) {
+			fmt.Fprintf(a.errOut, "Note: rewrote the stored entry %q as %s, the form the API accepts.\n", rp[0], rp[1])
+		}
 	}
 	return a.printNetwork(*u.JSON200)
 }
