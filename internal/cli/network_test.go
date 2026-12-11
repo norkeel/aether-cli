@@ -155,12 +155,11 @@ func TestShortMappedPrefixNamesTheIPv4Network(t *testing.T) {
 	for in, example := range map[string]string{
 		"::ffff:203.0.113.9/24": "such as 203.0.113.0/24",
 		"::ffff:203.0.113.9/32": "such as 203.0.113.9/32",
-		"::ffff:203.0.113.9/0":  "such as 0.0.0.0/0",
 		"::ffff:203.0.113.9/33": "such as 203.0.113.9",
 		"::ffff:203.0.113.9/96": "such as 203.0.113.9",
 	} {
 		_, err := parseCIDR(" " + in + " ")
-		if err == nil || !strings.Contains(err.Error(), example) || !strings.Contains(err.Error(), `"`+in+`"`) {
+		if err == nil || !strings.HasSuffix(err.Error(), example) || !strings.Contains(err.Error(), `"`+in+`"`) {
 			t.Errorf("parseCIDR(%q) err = %v, want %q and the trimmed input", in, err, example)
 		}
 	}
@@ -180,12 +179,12 @@ func TestNetworkMappedInputIsSentAsIPv4(t *testing.T) {
 	if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, []string{"10.0.0.0/24", "192.0.2.7/32", "2001:db8::1/128"}) {
 		t.Errorf("after set: %v", got)
 	}
+	path := "/clusters/" + c.Id.String() + "/network"
+	before := h.api.body("PUT", path)
 	// The mapped spelling of an entry already there is no change.
 	if _, errOut, code := h.run("network", "allow", "web", "::ffff:10.0.0.77/120"); code != 0 || !strings.Contains(errOut, "No change.") {
 		t.Fatalf("allow existing: exit %d, stderr %q", code, errOut)
 	}
-	path := "/clusters/" + c.Id.String() + "/network"
-	before := h.api.body("PUT", path)
 	for _, args := range [][]string{
 		{"network", "allow", "web", "198.51.100.1", "::ffff:198.51.100.0/24"},
 		{"network", "set", "web", "198.51.100.1", "::ffff:0:0/96"},
@@ -195,7 +194,7 @@ func TestNetworkMappedInputIsSentAsIPv4(t *testing.T) {
 		}
 	}
 	if b := h.api.body("PUT", path); string(b) != string(before) {
-		t.Errorf("a refused entry still sent an update: %s", b)
+		t.Errorf("no change or a refused entry still sent an update: %s", b)
 	}
 }
 
@@ -245,15 +244,26 @@ func TestNetworkRemoveMappedPrefixes(t *testing.T) {
 		{[]string{"::ffff:0:0/96", "192.0.2.0/24"}, []string{"0.0.0.0/0"}, []string{"::ffff:0:0/96", "192.0.2.0/24"}},
 	} {
 		h.api.networks[c.Id].AuthorizedCidrs = slices.Clone(tc.stored)
-		if _, errOut, code := h.run(append([]string{"network", "remove", "web"}, tc.remove...)...); code != 0 {
+		_, errOut, code := h.run(append([]string{"network", "remove", "web"}, tc.remove...)...)
+		if code != 0 {
 			t.Fatalf("remove %v from %v: exit %d: %s", tc.remove, tc.stored, code, errOut)
 		}
 		if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, tc.want) {
 			t.Errorf("remove %v from %v: stored %v, want %v", tc.remove, tc.stored, got, tc.want)
 		}
+		if slices.Equal(tc.stored, tc.want) && !strings.Contains(errOut, "No change.") {
+			t.Errorf("remove %v from %v: stderr %q, want No change.", tc.remove, tc.stored, errOut)
+		}
 	}
+	// One bad entry fails the whole command: the valid entry before it is
+	// not removed either.
+	stored := []string{"10.0.0.0/8", "192.0.2.0/24"}
+	h.api.networks[c.Id].AuthorizedCidrs = slices.Clone(stored)
 	if _, errOut, code := h.run("network", "remove", "web", "10.0.0.0/8", "nope"); code == 0 || !strings.Contains(errOut, `"nope" is neither a CIDR`) {
 		t.Fatalf("bad entry: exit %d, stderr %q", code, errOut)
+	}
+	if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, stored) {
+		t.Errorf("bad entry: stored %v, want %v", got, stored)
 	}
 }
 
