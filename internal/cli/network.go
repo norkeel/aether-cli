@@ -42,27 +42,62 @@ func normalizeCIDRs(in []string) ([]string, error) {
 	return out, nil
 }
 
-// parseCIDR returns a prefix, or a bare address as a single host (/32 or
-// /128), in canonical masked form.
-func parseCIDR(s string) (string, error) {
+// parsePrefix parses s as a prefix, or a bare address as a single host (/32
+// or /128), without changing the address family.
+func parsePrefix(s string) (netip.Prefix, error) {
 	s = strings.TrimSpace(s)
 	if p, err := netip.ParsePrefix(s); err == nil {
-		return p.Masked().String(), nil
+		return p, nil
 	}
-	if ip, err := netip.ParseAddr(s); err == nil {
-		return netip.PrefixFrom(ip, ip.BitLen()).String(), nil
+	ip, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("%q is neither a CIDR nor an IP address", s)
 	}
-	return "", fmt.Errorf("%q is neither a CIDR nor an IP address", s)
+	return netip.PrefixFrom(ip, ip.BitLen()), nil
 }
 
-// canonicalCIDR returns s in the form parseCIDR produces, or s itself when it
-// does not parse, so entries the API stored in another form still compare
-// equal to what the user typed.
+// parseCIDR turns what the user typed into the canonical masked prefix to
+// send to the API.
+//
+// An IPv4-mapped IPv6 form (::ffff:10.0.0.1, ::ffff:10.0.0.0/120) becomes
+// its IPv4 equivalent: the API unmaps client addresses before matching them
+// (aether-api internal/k8sproxy/clientip.go), so a mapped entry would match
+// no one and could lock the user out.
+func parseCIDR(s string) (string, error) {
+	p, err := parsePrefix(s)
+	if err != nil {
+		return "", err
+	}
+	if ip := p.Addr(); ip.Is4In6() && p.Bits() >= 96 {
+		p = netip.PrefixFrom(ip.Unmap(), p.Bits()-96)
+	}
+	return p.Masked().String(), nil
+}
+
+// canonicalCIDR is the key an entry the API already stores compares by: its
+// masked form, or s itself when it does not parse. It does not unmap, unlike
+// parseCIDR: a stored ::ffff:10.0.0.1/128 matches no client, so it is not the
+// same network as 10.0.0.1/32, and allow or set of the IPv4 form must still
+// write it.
 func canonicalCIDR(s string) string {
-	if c, err := parseCIDR(s); err == nil {
-		return c
+	if p, err := parsePrefix(s); err == nil {
+		return p.Masked().String()
 	}
 	return s
+}
+
+// sameCIDRSet reports whether two allowlists hold the same networks, in any
+// order and in any form the API may have stored them.
+func sameCIDRSet(a, b []string) bool {
+	norm := func(in []string) []string {
+		out := make([]string, len(in))
+		for i, s := range in {
+			out[i] = canonicalCIDR(s)
+		}
+		slices.Sort(out)
+		return slices.Compact(out)
+	}
+	return slices.Equal(norm(a), norm(b))
 }
 
 func (a *app) printNetwork(n client.ClusterNetwork) error {
@@ -99,7 +134,7 @@ func (a *app) updateNetwork(cmd *cobra.Command, ref string, allowAny bool, edit 
 	if len(next) == 0 && len(cur.AuthorizedCidrs) > 0 && !allowAny {
 		return fmt.Errorf("this would leave cluster %s with no authorized networks, which opens its API to every address; pass --allow-any if that is what you want", cl.Name)
 	}
-	if slices.Equal(next, cur.AuthorizedCidrs) {
+	if sameCIDRSet(next, cur.AuthorizedCidrs) {
 		fmt.Fprintln(a.errOut, "No change.")
 		return a.printNetwork(*cur)
 	}
@@ -169,7 +204,12 @@ func (a *app) networkRemoveCmd() *cobra.Command {
 				return err
 			}
 			return a.updateNetwork(cmd, args[0], allowAny, func(cur []string) []string {
-				return slices.DeleteFunc(cur, func(c string) bool { return slices.Contains(drop, canonicalCIDR(c)) })
+				// Match stored entries the way the input was read, so that
+				// removing 10.0.0.1 also drops a dead ::ffff:10.0.0.1 entry.
+				return slices.DeleteFunc(cur, func(c string) bool {
+					k, err := parseCIDR(c)
+					return err == nil && slices.Contains(drop, k)
+				})
 			})
 		},
 	}
