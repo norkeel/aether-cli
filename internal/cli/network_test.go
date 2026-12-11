@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -110,9 +111,6 @@ func TestNormalizeCIDRs(t *testing.T) {
 	if got, err := normalizeCIDRs([]string{"10.0.0.0/8", "bad", "192.0.2.1"}); err == nil || got != nil {
 		t.Errorf("normalizeCIDRs with a bad entry = %v, %v", got, err)
 	}
-	if canonicalCIDR("not a cidr") != "not a cidr" || canonicalCIDR("10.0.0.1/8") != "10.0.0.0/8" {
-		t.Error("canonicalCIDR")
-	}
 }
 
 // Entries that reduce to the same CIDR are sent once by allow and set, and a
@@ -147,5 +145,163 @@ func TestNetworkDuplicates(t *testing.T) {
 	}
 	if got := cidrs(); got != "192.0.2.1/32" {
 		t.Errorf("after remove: %s", got)
+	}
+}
+
+// The refusal of a short mapped prefix names the IPv4 network to give
+// instead: the same length for /32 and shorter, the bare address otherwise.
+// One bit longer than /96 is accepted as its IPv4 equivalent.
+func TestShortMappedPrefixNamesTheIPv4Network(t *testing.T) {
+	for in, example := range map[string]string{
+		"::ffff:203.0.113.9/24": "such as 203.0.113.0/24",
+		"::ffff:203.0.113.9/32": "such as 203.0.113.9/32",
+		"::ffff:203.0.113.9/33": "such as 203.0.113.9",
+		"::ffff:203.0.113.9/96": "such as 203.0.113.9",
+	} {
+		_, err := parseCIDR(" " + in + " ")
+		if err == nil || !strings.HasSuffix(err.Error(), example) || !strings.Contains(err.Error(), `"`+in+`"`) {
+			t.Errorf("parseCIDR(%q) err = %v, want %q and the trimmed input", in, err, example)
+		}
+	}
+	if got, err := parseCIDR("::ffff:203.0.113.9/97"); err != nil || got != "128.0.0.0/1" {
+		t.Errorf("parseCIDR(/97) = %q, %v", got, err)
+	}
+}
+
+// allow and set send what the user typed in a mapped form as the IPv4
+// network, and send nothing when one entry is refused.
+func TestNetworkMappedInputIsSentAsIPv4(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	if _, errOut, code := h.run("network", "set", "web", "::ffff:10.0.0.0/120", "::FFFF:192.0.2.7", "2001:db8::1"); code != 0 {
+		t.Fatalf("set: exit %d: %s", code, errOut)
+	}
+	if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, []string{"10.0.0.0/24", "192.0.2.7/32", "2001:db8::1/128"}) {
+		t.Errorf("after set: %v", got)
+	}
+	path := "/clusters/" + c.Id.String() + "/network"
+	before := h.api.body("PUT", path)
+	// The mapped spelling of an entry already there is no change.
+	if _, errOut, code := h.run("network", "allow", "web", "::ffff:10.0.0.77/120"); code != 0 || !strings.Contains(errOut, "No change.") {
+		t.Fatalf("allow existing: exit %d, stderr %q", code, errOut)
+	}
+	for _, args := range [][]string{
+		{"network", "allow", "web", "198.51.100.1", "::ffff:198.51.100.0/24"},
+		{"network", "set", "web", "198.51.100.1", "::ffff:0:0/96"},
+	} {
+		if _, errOut, code := h.run(args...); code == 0 || !strings.Contains(errOut, "matches no client") {
+			t.Fatalf("%v: exit %d, stderr %q", args, code, errOut)
+		}
+	}
+	if b := h.api.body("PUT", path); string(b) != string(before) {
+		t.Errorf("no change or a refused entry still sent an update: %s", b)
+	}
+}
+
+// Stored entries are compared by their masked form only, never unmapped.
+func TestCanonicalCIDR(t *testing.T) {
+	for in, want := range map[string]string{
+		"::ffff:10.0.0.1/128": "::ffff:10.0.0.1/128",
+		"::ffff:10.0.0.9/120": "::ffff:10.0.0.0/120",
+		"::ffff:0:0/96":       "::ffff:0.0.0.0/96",
+		"10.0.0.9/24":         "10.0.0.0/24",
+		"not a cidr":          "not a cidr",
+	} {
+		if got := canonicalCIDR(in); got != want {
+			t.Errorf("canonicalCIDR(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// allow of the mapped spelling adds the working IPv4 entry next to a dead
+// stored mapped one, and keeps the dead one.
+func TestNetworkAllowMappedNextToStoredMapped(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.networks[c.Id].AuthorizedCidrs = []string{"::ffff:10.0.0.1/128"}
+	if _, errOut, code := h.run("network", "allow", "web", "::ffff:10.0.0.1"); code != 0 {
+		t.Fatalf("allow: exit %d: %s", code, errOut)
+	}
+	if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, []string{"::ffff:10.0.0.1/128", "10.0.0.1/32"}) {
+		t.Errorf("after allow: %v", got)
+	}
+}
+
+// remove takes entries as stored: an IPv4 network also drops a stored mapped
+// prefix that unmaps to it, and a dead short mapped prefix that allow would
+// refuse can still be removed by its own spelling.
+func TestNetworkRemoveMappedPrefixes(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	for _, tc := range []struct {
+		stored []string
+		remove []string
+		want   []string
+	}{
+		{[]string{"::ffff:10.0.0.0/104", "10.0.0.0/8", "192.0.2.0/24"}, []string{"10.0.0.0/8"}, []string{"192.0.2.0/24"}},
+		{[]string{"::ffff:10.0.0.0/104", "10.0.0.0/8", "192.0.2.0/24"}, []string{"::ffff:10.0.0.0/104"}, []string{"10.0.0.0/8", "192.0.2.0/24"}},
+		{[]string{"::ffff:0:0/96", "192.0.2.0/24"}, []string{"::ffff:0.0.0.0/96"}, []string{"192.0.2.0/24"}},
+		{[]string{"::ffff:0:0/96", "192.0.2.0/24"}, []string{"0.0.0.0/0"}, []string{"::ffff:0:0/96", "192.0.2.0/24"}},
+	} {
+		h.api.networks[c.Id].AuthorizedCidrs = slices.Clone(tc.stored)
+		_, errOut, code := h.run(append([]string{"network", "remove", "web"}, tc.remove...)...)
+		if code != 0 {
+			t.Fatalf("remove %v from %v: exit %d: %s", tc.remove, tc.stored, code, errOut)
+		}
+		if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, tc.want) {
+			t.Errorf("remove %v from %v: stored %v, want %v", tc.remove, tc.stored, got, tc.want)
+		}
+		if slices.Equal(tc.stored, tc.want) && !strings.Contains(errOut, "No change.") {
+			t.Errorf("remove %v from %v: stderr %q, want No change.", tc.remove, tc.stored, errOut)
+		}
+	}
+	// One bad entry fails the whole command: the valid entry before it is
+	// not removed either.
+	stored := []string{"10.0.0.0/8", "192.0.2.0/24"}
+	h.api.networks[c.Id].AuthorizedCidrs = slices.Clone(stored)
+	if _, errOut, code := h.run("network", "remove", "web", "10.0.0.0/8", "nope"); code == 0 || !strings.Contains(errOut, `"nope" is neither a CIDR`) {
+		t.Fatalf("bad entry: exit %d, stderr %q", code, errOut)
+	}
+	if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, stored) {
+		t.Errorf("bad entry: stored %v, want %v", got, stored)
+	}
+}
+
+// "No change." compares sorted canonical lists with duplicates kept.
+func TestSameCIDRSet(t *testing.T) {
+	for _, tc := range []struct {
+		a, b []string
+		want bool
+	}{
+		{[]string{"10.0.0.0/24", "192.0.2.7/32"}, []string{"192.0.2.7/32", "10.0.0.9/24"}, true},
+		{nil, []string{}, true},
+		{[]string{"legacy"}, []string{"legacy"}, true},
+		{[]string{"10.0.0.0/24"}, []string{"10.0.0.0/24", "10.0.0.1/24"}, false},
+		{[]string{"10.0.0.0/24", "10.0.0.0/24"}, []string{"10.0.0.0/24", "10.0.0.0/24"}, true},
+		{[]string{"10.0.0.1/32"}, []string{"::ffff:10.0.0.1/128"}, false},
+		{[]string{"10.0.0.0/24"}, []string{"10.0.0.0/25"}, false},
+	} {
+		if got := sameCIDRSet(tc.a, tc.b); got != tc.want {
+			t.Errorf("sameCIDRSet(%v, %v) = %v, want %v", tc.a, tc.b, got, tc.want)
+		}
+		if got := sameCIDRSet(tc.b, tc.a); got != tc.want {
+			t.Errorf("sameCIDRSet(%v, %v) = %v, want %v (not symmetric)", tc.b, tc.a, got, tc.want)
+		}
+	}
+
+}
+
+// allow of a network a stored list already holds twice is no change: the
+// list is left as stored (set rewrites it once; see
+// TestNetworkSetSameEntriesIsNoChange).
+func TestNetworkAllowOverStoredDuplicateIsNoChange(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.networks[c.Id].AuthorizedCidrs = []string{"10.0.0.0/24", "10.0.0.5/24"}
+	if _, errOut, code := h.run("network", "allow", "web", "10.0.0.0/24"); code != 0 || !strings.Contains(errOut, "No change.") {
+		t.Fatalf("allow: exit %d, stderr %q", code, errOut)
+	}
+	if b := h.api.body("PUT", "/clusters/"+c.Id.String()+"/network"); b != nil {
+		t.Errorf("allow wrote the list: %s", b)
 	}
 }
