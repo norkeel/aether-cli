@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -148,19 +149,23 @@ func TestNetworkDuplicates(t *testing.T) {
 	}
 }
 
-// The refusal of a short mapped prefix names the IPv4 network to give
-// instead: the same length for /32 and shorter, the bare address otherwise.
-// One bit longer than /96 is accepted as its IPv4 equivalent.
+// The refusal of a short mapped prefix names the IPv6 network the input is
+// and the IPv4 network to give instead: the same length for /8 to /32, the
+// bare address for /33 to /96. One bit longer than /96 is accepted as its
+// IPv4 equivalent.
 func TestShortMappedPrefixNamesTheIPv4Network(t *testing.T) {
-	for in, example := range map[string]string{
-		"::ffff:203.0.113.9/24": "such as 203.0.113.0/24",
-		"::ffff:203.0.113.9/32": "such as 203.0.113.9/32",
-		"::ffff:203.0.113.9/33": "such as 203.0.113.9",
-		"::ffff:203.0.113.9/96": "such as 203.0.113.9",
+	for in, want := range map[string]struct{ net, example string }{
+		"::ffff:203.0.113.9/8":  {"::/8", "such as 203.0.0.0/8"},
+		"::ffff:203.0.113.9/24": {"::/24", "such as 203.0.113.0/24"},
+		"::ffff:203.0.113.9/31": {"::/31", "such as 203.0.113.8/31"},
+		"::ffff:203.0.113.9/32": {"::/32", "such as 203.0.113.9/32"},
+		"::ffff:203.0.113.9/33": {"::/33", "such as 203.0.113.9"},
+		"::ffff:203.0.113.9/80": {"::/80", "such as 203.0.113.9"},
+		"::ffff:203.0.113.9/96": {"::ffff:0.0.0.0/96", "such as 203.0.113.9"},
 	} {
 		_, err := parseCIDR(" " + in + " ")
-		if err == nil || !strings.HasSuffix(err.Error(), example) || !strings.Contains(err.Error(), `"`+in+`"`) {
-			t.Errorf("parseCIDR(%q) err = %v, want %q and the trimmed input", in, err, example)
+		if err == nil || !strings.HasSuffix(err.Error(), want.example) || !strings.Contains(err.Error(), `"`+in+`"`) || !strings.Contains(err.Error(), "the network "+want.net+",") {
+			t.Errorf("parseCIDR(%q) err = %v, want the trimmed input, the network %s and %q", in, err, want.net, want.example)
 		}
 	}
 	if got, err := parseCIDR("::ffff:203.0.113.9/97"); err != nil || got != "128.0.0.0/1" {
@@ -169,7 +174,8 @@ func TestShortMappedPrefixNamesTheIPv4Network(t *testing.T) {
 }
 
 // allow and set send what the user typed in a mapped form as the IPv4
-// network, and send nothing when one entry is refused.
+// network, and send nothing, nor warn about a broad network, when one entry
+// is refused.
 func TestNetworkMappedInputIsSentAsIPv4(t *testing.T) {
 	h := newHarness(t).signedIn()
 	c := h.api.addCluster("web", false)
@@ -186,10 +192,10 @@ func TestNetworkMappedInputIsSentAsIPv4(t *testing.T) {
 		t.Fatalf("allow existing: exit %d, stderr %q", code, errOut)
 	}
 	for _, args := range [][]string{
-		{"network", "allow", "web", "198.51.100.1", "::ffff:198.51.100.0/24"},
-		{"network", "set", "web", "198.51.100.1", "::ffff:0:0/96"},
+		{"network", "allow", "web", "128.0.0.0/1", "::ffff:198.51.100.0/24"},
+		{"network", "set", "web", "0.0.0.0/0", "::ffff:0:0/96"},
 	} {
-		if _, errOut, code := h.run(args...); code == 0 || !strings.Contains(errOut, "not an IPv4 network") {
+		if _, errOut, code := h.run(args...); code == 0 || !strings.Contains(errOut, "not an IPv4 network") || strings.Contains(errOut, "Warning") {
 			t.Fatalf("%v: exit %d, stderr %q", args, code, errOut)
 		}
 	}
@@ -303,5 +309,43 @@ func TestNetworkAllowOverStoredDuplicateIsNoChange(t *testing.T) {
 	}
 	if b := h.api.body("PUT", "/clusters/"+c.Id.String()+"/network"); b != nil {
 		t.Errorf("allow wrote the list: %s", b)
+	}
+}
+
+// broadIPv4 owns the /7 and /8 boundary; it only ever sees IPv4 or IPv6
+// prefixes, never a mapped one.
+func TestBroadIPv4(t *testing.T) {
+	for in, want := range map[string]bool{
+		"0.0.0.0/0":      true,
+		"128.0.0.0/1":    true,
+		"254.0.0.0/7":    true,
+		"10.0.0.0/8":     false,
+		"203.0.113.7/32": false,
+		"::/0":           false,
+		"2000::/3":       false,
+	} {
+		if got := broadIPv4(netip.MustParsePrefix(in)); got != want {
+			t.Errorf("broadIPv4(%s) = %v, want %v", in, got, want)
+		}
+	}
+}
+
+// The warning names a broad network once, in its canonical form, on stderr
+// only, and only for allow and set.
+func TestBroadIPv4WarningText(t *testing.T) {
+	h := newHarness(t).signedIn()
+	h.api.addCluster("web", false)
+	out, errOut, code := h.run("network", "set", "web", "1.2.3.4/7", "0.0.0.0/7", "-o", "json")
+	if code != 0 {
+		t.Fatalf("set: exit %d: %s", code, errOut)
+	}
+	if want := "Warning: 0.0.0.0/7 admits 1/128 of all IPv4 addresses.\n"; errOut != want {
+		t.Errorf("stderr %q, want %q", errOut, want)
+	}
+	if strings.Contains(out, "Warning") || !strings.HasPrefix(strings.TrimSpace(out), "{") {
+		t.Errorf("stdout %q: the warning must stay off the JSON on stdout", out)
+	}
+	if _, errOut, code := h.run("network", "remove", "web", "0.0.0.0/7", "--allow-any"); code != 0 || strings.Contains(errOut, "Warning") {
+		t.Errorf("remove: exit %d, stderr %q", code, errOut)
 	}
 }
