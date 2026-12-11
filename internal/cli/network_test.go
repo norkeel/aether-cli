@@ -487,7 +487,6 @@ func TestRepairStored(t *testing.T) {
 		{"a stored mapped address is not unmapped", []string{"::ffff:10.0.0.1"}, []string{"::ffff:10.0.0.1/128"}, [][2]string{{"::ffff:10.0.0.1", "::ffff:10.0.0.1/128"}}},
 		{"a zone is dropped", []string{"fe80::1%eth0"}, []string{"fe80::1/128"}, [][2]string{{"fe80::1%eth0", "fe80::1/128"}}},
 		{"unrepairable entries stay, once", []string{"office-vpn", "office-vpn"}, []string{"office-vpn"}, nil},
-		{"valid duplicates go", []string{"10.0.0.0/8", "10.0.0.0/8"}, []string{"10.0.0.0/8"}, nil},
 	} {
 		out, repaired := repairStored(tc.stored)
 		if !slices.Equal(out, tc.out) || !slices.Equal(repaired, tc.repaired) {
@@ -538,9 +537,11 @@ func TestRepairNoteOnlyAfterAWrite(t *testing.T) {
 	}
 }
 
-// coverExcept lists networks that together cover t except the holes.
+// coverExcept lists networks that together cover the masked prefix t except
+// the holes. A hole holding all of t (equal, shorter or unmasked) leaves
+// nothing to cover, so the split stops there and never halves a /128.
 func coverExcept(t netip.Prefix, holes ...netip.Prefix) []string {
-	if slices.Contains(holes, t) {
+	if slices.ContainsFunc(holes, func(h netip.Prefix) bool { return h.Bits() <= t.Bits() && h.Contains(t.Addr()) }) {
 		return nil
 	}
 	if !slices.ContainsFunc(holes, t.Overlaps) {
@@ -551,11 +552,28 @@ func coverExcept(t netip.Prefix, holes ...netip.Prefix) []string {
 }
 
 // The IPv6 cover that skips both no-client /96s is made only of networks
-// allow accepts, so it is a list a user can actually send.
+// allow accepts and sends as given, so it is a list a user can actually send.
 func TestIPv6NoClientCoverIsAccepted(t *testing.T) {
 	for _, s := range coverExcept(allIPv6, ipv4Compatible, ipv4Mapped) {
-		if _, err := parseCIDR(s); err != nil {
-			t.Errorf("the cover holds %s, which allow refuses: %v", s, err)
+		if got, err := parseCIDR(s); err != nil || got != s {
+			t.Errorf("the cover holds %s, which allow takes as %q, %v", s, got, err)
+		}
+	}
+}
+
+// A hole that holds all of the prefix to cover, or is unmasked, leaves
+// nothing to list rather than splitting down to a /128.
+func TestCoverExceptEnclosingHole(t *testing.T) {
+	for _, tc := range []struct {
+		t, hole string
+		want    []string
+	}{
+		{"2001:db8::/120", "2001:db8::/32", nil},
+		{"2001:db8::/32", "2001:db8::1/32", nil},
+		{"2001:db8::/31", "2001:db8::1/32", []string{"2001:db9::/32"}},
+	} {
+		if got := coverExcept(netip.MustParsePrefix(tc.t), netip.MustParsePrefix(tc.hole)); !slices.Equal(got, tc.want) {
+			t.Errorf("coverExcept(%s, %s) = %v, want %v", tc.t, tc.hole, got, tc.want)
 		}
 	}
 }

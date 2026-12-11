@@ -897,15 +897,17 @@ func TestIPv6CoverAllButIPv4CompatibleNeedsAllowAny(t *testing.T) {
 // written back in masked form: set repairs them even when the networks are
 // the same, and allow and remove carry the repaired form.
 func TestLegacyStoredEntriesAreRepaired(t *testing.T) {
+	const bare, padded = `rewrote the stored entry "192.0.2.1" as 192.0.2.1/32`, `rewrote the stored entry " 10.0.0.0/8 " as 10.0.0.0/8`
 	for _, tc := range []struct {
-		args []string
-		want []string
+		args  []string
+		want  []string
+		notes []string // a removed entry is not noted as rewritten
 	}{
-		{[]string{"network", "set", "web", "192.0.2.1", "10.0.0.0/8"}, []string{"192.0.2.1/32", "10.0.0.0/8"}},
-		{[]string{"network", "allow", "web", "203.0.113.0/24"}, []string{"192.0.2.1/32", "10.0.0.0/8", "203.0.113.0/24"}},
-		{[]string{"network", "allow", "web", "192.0.2.1"}, []string{"192.0.2.1/32", "10.0.0.0/8"}},
-		{[]string{"network", "remove", "web", "192.0.2.1"}, []string{"10.0.0.0/8"}},
-		{[]string{"network", "remove", "web", "10.0.0.0/8"}, []string{"192.0.2.1/32"}},
+		{[]string{"network", "set", "web", "192.0.2.1", "10.0.0.0/8"}, []string{"192.0.2.1/32", "10.0.0.0/8"}, []string{bare, padded}},
+		{[]string{"network", "allow", "web", "203.0.113.0/24"}, []string{"192.0.2.1/32", "10.0.0.0/8", "203.0.113.0/24"}, []string{bare, padded}},
+		{[]string{"network", "allow", "web", "192.0.2.1"}, []string{"192.0.2.1/32", "10.0.0.0/8"}, []string{bare, padded}},
+		{[]string{"network", "remove", "web", "192.0.2.1"}, []string{"10.0.0.0/8"}, []string{padded}},
+		{[]string{"network", "remove", "web", "10.0.0.0/8"}, []string{"192.0.2.1/32"}, []string{bare}},
 	} {
 		h := newHarness(t).signedIn()
 		c := h.api.addCluster("web", false)
@@ -918,8 +920,8 @@ func TestLegacyStoredEntriesAreRepaired(t *testing.T) {
 		if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, tc.want) {
 			t.Errorf("%v: stored %v, want %v", tc.args, got, tc.want)
 		}
-		if tc.args[1] != "remove" && !strings.Contains(errOut, `rewrote the stored entry "192.0.2.1" as 192.0.2.1/32`) {
-			t.Errorf("%v: stderr %q", tc.args, errOut)
+		if n := strings.Count(errOut, "rewrote"); n != len(tc.notes) || slices.ContainsFunc(tc.notes, func(note string) bool { return !strings.Contains(errOut, note) }) {
+			t.Errorf("%v: stderr %q, want the notes %q", tc.args, errOut, tc.notes)
 		}
 	}
 	// A list the API accepts as stored is still no change.
