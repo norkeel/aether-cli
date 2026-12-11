@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -17,9 +18,44 @@ import (
 
 func stdinIsTerminal() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
 
-func readTerminalSecret() (string, error) {
-	b, err := term.ReadPassword(int(os.Stdin.Fd()))
-	return string(b), err
+// readTerminalSecret reads a line from the terminal without echoing it. Ctrl-C
+// cancels ctx rather than killing the process (see app.run), so the prompt
+// gives up on ctx and puts the terminal's echo back itself.
+func readTerminalSecret(ctx context.Context) (string, error) {
+	fd := int(os.Stdin.Fd())
+	state, err := term.GetState(fd)
+	if err != nil {
+		return "", err
+	}
+	s, err := readInterruptibly(ctx, func() (string, error) {
+		b, err := term.ReadPassword(fd)
+		return string(b), err
+	})
+	if ctx.Err() != nil {
+		_ = term.Restore(fd, state)
+	}
+	return s, err
+}
+
+// readInterruptibly runs read, a blocking read of a prompt's answer, and gives
+// up when ctx is cancelled. Ctrl-C only cancels the context (see app.run), so
+// a plain blocking read would ignore it until Enter is pressed.
+func readInterruptibly(ctx context.Context, read func() (string, error)) (string, error) {
+	type result struct {
+		s   string
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		s, err := read()
+		ch <- result{s, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.s, r.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 }
 
 func (a *app) authCmd() *cobra.Command {
@@ -45,7 +81,7 @@ sent there, so  norkeel --endpoint https://dev.api.norkeel.com auth login
 signs in to dev.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			token, err := a.readToken(withToken)
+			token, err := a.readToken(cmd.Context(), withToken)
 			if err != nil {
 				return err
 			}
@@ -67,7 +103,10 @@ signs in to dev.`,
 			case len(orgs) == 1:
 				f.OrganizationID = orgs[0].Id.String()
 			case config.SameEndpoint(cmp.Or(a.file.Endpoint, config.DefaultEndpoint), a.s.Endpoint):
-				f.OrganizationID = a.file.OrganizationID
+				// Keep the saved default only if the new token sees it.
+				if _, err := findOrg(orgs, a.file.OrganizationID); err == nil {
+					f.OrganizationID = a.file.OrganizationID
+				}
 			}
 			if err := config.Save(a.cfgPath, f); err != nil {
 				return err
@@ -88,18 +127,26 @@ signs in to dev.`,
 	return cmd
 }
 
-func (a *app) readToken(fromStdin bool) (string, error) {
+func (a *app) readToken(ctx context.Context, fromStdin bool) (string, error) {
 	var token string
 	switch {
 	case fromStdin || !a.isTerminal():
-		line, err := bufio.NewReader(a.in).ReadString('\n')
+		if !fromStdin {
+			// Without a terminal there is no prompt to show; say what the
+			// command is waiting for rather than hanging silently.
+			fmt.Fprintln(a.errOut, "Standard input is not a terminal: reading the API token from it.")
+		}
+		line, err := readInterruptibly(ctx, func() (string, error) { return bufio.NewReader(a.in).ReadString('\n') })
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		if err != nil && line == "" {
 			return "", errors.New("no token on standard input")
 		}
 		token = line
 	default:
 		fmt.Fprint(a.errOut, "API token (from the Bridge, Settings → API Tokens): ")
-		t, err := a.readSecret()
+		t, err := a.readSecret(ctx)
 		fmt.Fprintln(a.errOut)
 		if err != nil {
 			return "", err

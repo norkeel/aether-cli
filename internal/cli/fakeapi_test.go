@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -103,6 +104,10 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		f.bodies[r.Method+" "+r.URL.Path] = body
 	}
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/v1/"), "/")
+	if len(parts) == 1 && parts[0] == "regions" {
+		writeJSON(w, 200, map[string]any{"items": []map[string]any{{"id": "hel1", "name": "Helsinki", "location": "FI", "available": true}}})
+		return
+	}
 	// organizations
 	if len(parts) == 1 && parts[0] == "organizations" {
 		writeJSON(w, 200, client.OrganizationList{Items: []client.Organization{f.org}})
@@ -116,8 +121,6 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case len(parts) == 0:
 		writeJSON(w, 200, f.org)
-	case len(parts) == 1 && parts[0] == "regions":
-		writeJSON(w, 200, map[string]any{"items": []map[string]any{{"id": "hel1", "name": "Helsinki", "location": "FI", "available": true}}})
 	case len(parts) == 1 && parts[0] == "clusters" && r.Method == http.MethodGet:
 		var items []client.Cluster
 		for _, c := range f.clusters {
@@ -232,7 +235,7 @@ func (h *harness) run(args ...string) (string, string, int) {
 	a := &app{version: "test", in: strings.NewReader(h.stdin), out: &out, errOut: &errOut,
 		getenv:       func(k string) string { return h.env[k] },
 		isTerminal:   func() bool { return h.terminal },
-		readSecret:   func() (string, error) { return testToken, nil },
+		readSecret:   func(context.Context) (string, error) { return testToken, nil },
 		pollInterval: time.Millisecond}
 	code := a.run(args)
 	return out.String(), errOut.String(), code

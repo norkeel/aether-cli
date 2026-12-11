@@ -172,6 +172,11 @@ See regions with  norkeel regions  and versions with  norkeel versions.`,
 // returns an error when the cluster ends up failed or degraded.
 func (a *app) waitCluster(ctx context.Context, t target, timeout time.Duration, wantVersion string) (client.Cluster, error) {
 	cl := t.cluster
+	// A patch upgrade asked for as a bare minor ("--to 1.33" on 1.33.2)
+	// already matches the version the cluster runs before the upgrade starts:
+	// there the target only counts once the cluster has visibly moved.
+	before := str(cl.ObservedKubernetesVersion)
+	ambiguous := versionReached(before, wantVersion)
 	sawChange := false
 	err := a.poll(ctx, "cluster "+cl.Name, timeout, func(ctx context.Context) (string, bool, error) {
 		r, err := t.c.GetClusterWithResponse(ctx, t.org, cl.Id)
@@ -181,8 +186,9 @@ func (a *app) waitCluster(ctx context.Context, t target, timeout time.Duration, 
 		cl = *r.JSON200
 		switch cl.Status {
 		case client.ClusterStatusRunning:
-			done := wantVersion == "" || versionReached(str(cl.ObservedKubernetesVersion), wantVersion) ||
-				(cl.ObservedKubernetesVersion == nil && sawChange)
+			observed := str(cl.ObservedKubernetesVersion)
+			reached := versionReached(observed, wantVersion) && (!ambiguous || sawChange || observed != before)
+			done := wantVersion == "" || reached || (cl.ObservedKubernetesVersion == nil && sawChange)
 			return string(cl.Status), done, nil
 		case client.ClusterStatusFailed, client.ClusterStatusDegraded, client.ClusterStatusDeleting:
 			return "", false, fmt.Errorf("cluster %s is %s: %s", cl.Name, cl.Status, str(cl.StatusMessage))
@@ -257,7 +263,7 @@ script pass --yes.`,
 				return err
 			}
 			cl := t.cluster
-			if err := a.confirm(yes, "cluster", cl.Name); err != nil {
+			if err := a.confirm(ctx, yes, "cluster", cl.Name); err != nil {
 				return err
 			}
 			r, err := t.c.DeleteClusterWithResponse(ctx, t.org, cl.Id)
@@ -272,6 +278,11 @@ script pass --yes.`,
 				r, err := t.c.GetClusterWithResponse(ctx, t.org, cl.Id)
 				if err := check(r, err, 200); err != nil {
 					return "", err
+				}
+				// A teardown that failed will not reach 404: say so now
+				// instead of polling until --timeout.
+				if r.JSON200.Status == client.ClusterStatusFailed {
+					return "", fmt.Errorf("cluster %s is %s: %s", cl.Name, r.JSON200.Status, str(r.JSON200.StatusMessage))
 				}
 				return string(r.JSON200.Status), nil
 			})

@@ -1,13 +1,20 @@
 package cli
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/norkeel/aether-cli/internal/apiclient"
 	"github.com/norkeel/aether-cli/internal/client"
 	"github.com/norkeel/aether-cli/internal/config"
 )
@@ -300,5 +307,66 @@ func TestVersionReached(t *testing.T) {
 		if got := versionReached(c.observed, c.target); got != c.want {
 			t.Errorf("versionReached(%q, %q) = %v", c.observed, c.target, got)
 		}
+	}
+}
+
+func TestEmptyListIsJSONArray(t *testing.T) {
+	h := newHarness(t).signedIn()
+	out, errOut, code := h.run("clusters", "list", "-o", "json")
+	if code != 0 || strings.TrimSpace(out) != "[]" {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
+	}
+}
+
+func TestNonJSONSuccessIsAnErrorNotAPanic(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, "<html>a web app</html>")
+	}))
+	defer srv.Close()
+	h := newHarness(t).signedIn()
+	h.env["NORKEEL_ENDPOINT"] = srv.URL
+	_, errOut, code := h.run("orgs", "list")
+	if code == 0 || !strings.Contains(errOut, "without a JSON body") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+}
+
+func TestUpgradeWaitBareMinorWaitsForTheChange(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	old := "v1.33.2"
+	c.ObservedKubernetesVersion = &old
+	var errOut bytes.Buffer
+	a := &app{errOut: &errOut, pollInterval: time.Millisecond}
+	cl, err := apiclient.New(h.api.srv.URL, testToken, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A patch upgrade asked for as "1.33" has not happened while the cluster
+	// still runs the old patch, so the wait must not report it done.
+	_, err = a.waitCluster(t.Context(), target{cl, h.api.org.Id, *c}, 50*time.Millisecond, "1.33")
+	if err == nil || !strings.Contains(err.Error(), "gave up") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestConfirmGivesUpOnInterrupt(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	var errOut bytes.Buffer
+	a := &app{in: pr, errOut: &errOut, isTerminal: func() bool { return true }}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := a.confirm(ctx, false, "cluster", "web"); err == nil || !strings.Contains(err.Error(), "nothing was deleted") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestWaitTimeoutMustBePositive(t *testing.T) {
+	h := newHarness(t).signedIn()
+	_, errOut, code := h.run("clusters", "create", "api", "--region", "hel1", "--version", "1.33", "--wait", "--timeout", "0s")
+	if code == 0 || !strings.Contains(errOut, "--timeout must be positive") || len(h.api.clusters) != 0 {
+		t.Fatalf("exit %d, stderr %q, clusters %d", code, errOut, len(h.api.clusters))
 	}
 }
