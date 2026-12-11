@@ -312,21 +312,95 @@ func TestNetworkAllowOverStoredDuplicateIsNoChange(t *testing.T) {
 	}
 }
 
-// broadIPv4 owns the /7 and /8 boundary; it only ever sees IPv4 or IPv6
-// prefixes, never a mapped one.
-func TestBroadIPv4(t *testing.T) {
+// broadNetwork owns the boundaries: IPv4 below /8, IPv6 below /16. It only
+// ever sees IPv4 or IPv6 prefixes, never a mapped one.
+func TestBroadNetwork(t *testing.T) {
 	for in, want := range map[string]bool{
 		"0.0.0.0/0":      true,
 		"128.0.0.0/1":    true,
 		"254.0.0.0/7":    true,
 		"10.0.0.0/8":     false,
 		"203.0.113.7/32": false,
-		"::/0":           false,
-		"2000::/3":       false,
+		"::/0":           true,
+		"2000::/3":       true,
+		"2000::/15":      true,
+		"2001::/16":      false,
+		"2001:db8::/32":  false,
 	} {
-		if got := broadIPv4(netip.MustParsePrefix(in)); got != want {
-			t.Errorf("broadIPv4(%s) = %v, want %v", in, got, want)
+		if got := broadNetwork(netip.MustParsePrefix(in)); got != want {
+			t.Errorf("broadNetwork(%s) = %v, want %v", in, got, want)
 		}
+	}
+}
+
+func TestOpensToAll(t *testing.T) {
+	const empty = "leaves no authorized networks, which opens the API to every address"
+	for _, tc := range []struct {
+		name      string
+		cur, next []string
+		want      string
+	}{
+		{"open stays open", nil, nil, ""},
+		{"a /0 on an open cluster narrows it", nil, []string{"0.0.0.0/0"}, ""},
+		{"emptying", []string{"10.0.0.0/8"}, nil, empty},
+		{"emptying a stored /0", []string{"0.0.0.0/0"}, []string{}, empty},
+		{"unchanged", []string{"10.0.0.0/8"}, []string{"10.0.0.0/8"}, ""},
+		{"adds IPv4 /0", []string{"10.0.0.0/8"}, []string{"10.0.0.0/8", "0.0.0.0/0"}, "adds 0.0.0.0/0, which opens the API to every IPv4 address"},
+		{"adds IPv6 /0", []string{"10.0.0.0/8"}, []string{"::/0"}, "adds ::/0, which opens the API to every IPv6 address"},
+		{"stored /0 kept", []string{"0.0.0.0/0"}, []string{"192.0.2.0/24", "0.0.0.0/0"}, ""},
+		{"stored unmasked /0 kept", []string{"10.1.2.3/0"}, []string{"0.0.0.0/0"}, ""},
+		{"the other family's /0 is new", []string{"0.0.0.0/0"}, []string{"0.0.0.0/0", "::/0"}, "adds ::/0, which opens the API to every IPv6 address"},
+		{"unparsable entries are no /0", []string{"legacy-entry"}, []string{"legacy-entry", "0.0.0.0/0"}, "adds 0.0.0.0/0, which opens the API to every IPv4 address"},
+		{"an unparsable entry alone", []string{"10.0.0.0/8"}, []string{"legacy-entry"}, ""},
+	} {
+		if got := opensToAll(tc.cur, tc.next); got != tc.want {
+			t.Errorf("%s: opensToAll(%q, %q) = %q, want %q", tc.name, tc.cur, tc.next, got, tc.want)
+		}
+	}
+}
+
+// The refusal names the cluster and why; emptying keeps its own reason, and
+// a /0 already stored needs no flag to stay or to have others removed.
+func TestSlashZeroGuardMessages(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.networks[c.Id].AuthorizedCidrs = []string{"10.0.0.0/8"}
+	for args, want := range map[string]string{
+		"allow web 1.2.3.4/0":   "this change to cluster web adds 0.0.0.0/0, which opens the API to every IPv4 address; pass --allow-any if that is what you want",
+		"set web ::/0":          "this change to cluster web adds ::/0, which opens the API to every IPv6 address; pass --allow-any if that is what you want",
+		"remove web 10.0.0.0/8": "this change to cluster web leaves no authorized networks, which opens the API to every address; pass --allow-any if that is what you want",
+	} {
+		if _, errOut, code := h.run(append([]string{"network"}, strings.Fields(args)...)...); code == 0 || !strings.Contains(errOut, want) {
+			t.Errorf("%s: exit %d, stderr %q, want %q", args, code, errOut, want)
+		}
+	}
+	if b := h.api.body("PUT", "/clusters/"+c.Id.String()+"/network"); b != nil {
+		t.Fatalf("a refused change was sent: %s", b)
+	}
+
+	// --allow-any on allow lets the /0 through, with no warning.
+	if _, errOut, code := h.run("network", "allow", "web", "0.0.0.0/0", "--allow-any"); code != 0 || errOut != "" {
+		t.Fatalf("allow --allow-any: exit %d, stderr %q", code, errOut)
+	}
+	// With the /0 stored: the same list is no change, and removing another
+	// entry needs no flag.
+	if _, errOut, code := h.run("network", "set", "web", "0.0.0.0/0", "10.0.0.0/8"); code != 0 || errOut != "No change.\n" {
+		t.Errorf("set unchanged: exit %d, stderr %q", code, errOut)
+	}
+	if _, errOut, code := h.run("network", "remove", "web", "10.0.0.0/8"); code != 0 {
+		t.Errorf("remove beside a stored /0: exit %d, stderr %q", code, errOut)
+	}
+	if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, []string{"0.0.0.0/0"}) {
+		t.Errorf("stored %v", got)
+	}
+}
+
+// The IPv6 warning gives the share of the IPv6 space at the boundary.
+func TestBroadIPv6WarningText(t *testing.T) {
+	h := newHarness(t).signedIn()
+	h.api.addCluster("web", false)
+	if _, errOut, code := h.run("network", "set", "web", "2001:db8::/15", "::/1"); code != 0 || errOut != "Warning: 2000::/15 admits 1/32768 of all IPv6 addresses.\nWarning: ::/1 admits 1/2 of all IPv6 addresses.\n" {
+		t.Errorf("exit %d, stderr %q", code, errOut)
 	}
 }
 
@@ -345,7 +419,10 @@ func TestBroadIPv4WarningText(t *testing.T) {
 	if strings.Contains(out, "Warning") || !strings.HasPrefix(strings.TrimSpace(out), "{") {
 		t.Errorf("stdout %q: the warning must stay off the JSON on stdout", out)
 	}
-	if _, errOut, code := h.run("network", "remove", "web", "0.0.0.0/7", "--allow-any"); code != 0 || strings.Contains(errOut, "Warning") {
+	if _, errOut, code := h.run("network", "allow", "web", "200.1.2.3/6"); code != 0 || errOut != "Warning: 200.0.0.0/6 admits 1/64 of all IPv4 addresses.\n" {
+		t.Errorf("allow: exit %d, stderr %q", code, errOut)
+	}
+	if _, errOut, code := h.run("network", "remove", "web", "0.0.0.0/7", "200.0.0.0/6", "--allow-any"); code != 0 || strings.Contains(errOut, "Warning") {
 		t.Errorf("remove: exit %d, stderr %q", code, errOut)
 	}
 }
