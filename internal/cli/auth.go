@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
@@ -58,10 +59,14 @@ signs in to dev.`,
 			f := config.File{Endpoint: a.s.Endpoint, Token: token}
 			switch {
 			case a.flagOrg != "":
-				f.OrganizationID = a.flagOrg
+				o, err := findOrg(orgs, a.flagOrg)
+				if err != nil {
+					return err
+				}
+				f.OrganizationID = o.Id.String()
 			case len(orgs) == 1:
 				f.OrganizationID = orgs[0].Id.String()
-			case config.SameEndpoint(a.file.Endpoint, a.s.Endpoint):
+			case config.SameEndpoint(cmp.Or(a.file.Endpoint, config.DefaultEndpoint), a.s.Endpoint):
 				f.OrganizationID = a.file.OrganizationID
 			}
 			if err := config.Save(a.cfgPath, f); err != nil {
@@ -116,6 +121,10 @@ func (a *app) authLogoutCmd() *cobra.Command {
 		RunE: func(*cobra.Command, []string) error {
 			if a.file.Token == "" {
 				fmt.Fprintln(a.out, "No token is saved.")
+				return nil
+			}
+			if a.s.SavedEndpoint != "" {
+				fmt.Fprintf(a.out, "No token is saved for %s (the saved token is for %s; run logout with --endpoint %s to remove it).\n", a.s.Endpoint, a.s.SavedEndpoint, a.s.SavedEndpoint)
 				return nil
 			}
 			f := a.file

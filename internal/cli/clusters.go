@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -146,7 +147,7 @@ See regions with  norkeel regions  and versions with  norkeel versions.`,
 			cl := *r.JSON202
 			fmt.Fprintf(a.errOut, "Cluster %s accepted (id %s).\n", cl.Name, cl.Id)
 			if wait.on {
-				if cl, err = a.waitCluster(ctx, target{c, org, cl}, wait.timeout); err != nil {
+				if cl, err = a.waitCluster(ctx, target{c, org, cl}, wait.timeout, ""); err != nil {
 					return err
 				}
 			}
@@ -164,10 +165,14 @@ See regions with  norkeel regions  and versions with  norkeel versions.`,
 	return cmd
 }
 
-// waitCluster polls until the cluster leaves provisioning/upgrading. It
+// waitCluster polls until the cluster is running, and with wantVersion set,
+// until it runs that version: the API flips a cluster to upgrading only once
+// the operator picks the upgrade up, so right after the request it can still
+// read running on the old version. It
 // returns an error when the cluster ends up failed or degraded.
-func (a *app) waitCluster(ctx context.Context, t target, timeout time.Duration) (client.Cluster, error) {
+func (a *app) waitCluster(ctx context.Context, t target, timeout time.Duration, wantVersion string) (client.Cluster, error) {
 	cl := t.cluster
+	sawChange := false
 	err := a.poll(ctx, "cluster "+cl.Name, timeout, func(ctx context.Context) (string, bool, error) {
 		r, err := t.c.GetClusterWithResponse(ctx, t.org, cl.Id)
 		if err := check(r, err, 200); err != nil {
@@ -176,10 +181,13 @@ func (a *app) waitCluster(ctx context.Context, t target, timeout time.Duration) 
 		cl = *r.JSON200
 		switch cl.Status {
 		case client.ClusterStatusRunning:
-			return string(cl.Status), true, nil
+			done := wantVersion == "" || versionReached(str(cl.ObservedKubernetesVersion), wantVersion) ||
+				(cl.ObservedKubernetesVersion == nil && sawChange)
+			return string(cl.Status), done, nil
 		case client.ClusterStatusFailed, client.ClusterStatusDegraded, client.ClusterStatusDeleting:
 			return "", false, fmt.Errorf("cluster %s is %s: %s", cl.Name, cl.Status, str(cl.StatusMessage))
 		}
+		sawChange = true
 		return string(cl.Status), false, nil
 	})
 	return cl, err
@@ -217,7 +225,7 @@ after the control plane.`,
 			}
 			if wait.on {
 				t.cluster = cl
-				if cl, err = a.waitCluster(ctx, t, wait.timeout); err != nil {
+				if cl, err = a.waitCluster(ctx, t, wait.timeout, to); err != nil {
 					return err
 				}
 			}
@@ -256,7 +264,7 @@ script pass --yes.`,
 			if err := check(r, err, 200, 202); err != nil {
 				return err
 			}
-			fmt.Fprintf(a.out, "Cluster %s is being deleted.\n", cl.Name)
+			fmt.Fprintf(a.errOut, "Cluster %s is being deleted.\n", cl.Name)
 			if !wait.on {
 				return nil
 			}
@@ -272,4 +280,11 @@ script pass --yes.`,
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "do not ask for confirmation")
 	waitFlags(cmd, &wait, "the cluster is gone")
 	return cmd
+}
+
+// versionReached reports whether an observed version ("v1.34.2" or
+// "1.34.2") is the target, given as a minor ("1.34") or a full version.
+func versionReached(observed, target string) bool {
+	observed = strings.TrimPrefix(observed, "v")
+	return observed != "" && (observed == target || strings.HasPrefix(observed, target+"."))
 }

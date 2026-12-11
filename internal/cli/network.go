@@ -44,6 +44,16 @@ func normalizeCIDRs(in []string) ([]string, error) {
 	return out, nil
 }
 
+// canonicalCIDR returns s in the form normalizeCIDRs produces, or s itself
+// when it does not parse, so entries the API stored in another form still
+// compare equal to what the user typed.
+func canonicalCIDR(s string) string {
+	if n, err := normalizeCIDRs([]string{s}); err == nil {
+		return n[0]
+	}
+	return s
+}
+
 func (a *app) printNetwork(n client.ClusterNetwork) error {
 	return a.printObject(n, func() [][2]string { return networkFields(n) })
 }
@@ -125,7 +135,7 @@ accepts every address today, this restricts it to the networks given.`,
 			}
 			return a.updateNetwork(cmd, args[0], false, func(cur []string) []string {
 				for _, c := range add {
-					if !slices.Contains(cur, c) {
+					if !slices.ContainsFunc(cur, func(x string) bool { return canonicalCIDR(x) == c }) {
 						cur = append(cur, c)
 					}
 				}
@@ -148,7 +158,7 @@ func (a *app) networkRemoveCmd() *cobra.Command {
 				return err
 			}
 			return a.updateNetwork(cmd, args[0], allowAny, func(cur []string) []string {
-				return slices.DeleteFunc(cur, func(c string) bool { return slices.Contains(drop, c) })
+				return slices.DeleteFunc(cur, func(c string) bool { return slices.Contains(drop, canonicalCIDR(c)) })
 			})
 		},
 	}

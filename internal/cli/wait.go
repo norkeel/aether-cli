@@ -32,13 +32,16 @@ func waitFlags(cmd *cobra.Command, w *waitOpts, what string) {
 // poll calls step every pollInterval until it reports done, returns an
 // error, or timeout passes. Each new status is printed once to stderr, so a
 // script's stdout stays clean.
-func (a *app) poll(ctx context.Context, what string, timeout time.Duration, step func(context.Context) (status string, done bool, err error)) error {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+func (a *app) poll(parent context.Context, what string, timeout time.Duration, step func(context.Context) (status string, done bool, err error)) error {
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	last := ""
 	for {
 		status, done, err := step(ctx)
-		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		// Judge by the wait's own context, not the error: an HTTP client
+		// timeout on one request also matches context.DeadlineExceeded, and
+		// must not be reported as the whole wait running out.
+		if err != nil && ctx.Err() == nil {
 			return err
 		}
 		if err == nil {
@@ -54,6 +57,9 @@ func (a *app) poll(ctx context.Context, what string, timeout time.Duration, step
 			case <-time.After(a.pollInterval):
 				continue
 			}
+		}
+		if err := parent.Err(); err != nil {
+			return fmt.Errorf("stopped waiting for %s (last status %q); the operation goes on in the background: %w", what, last, err)
 		}
 		return fmt.Errorf("gave up waiting for %s after %s (last status %q); the operation goes on in the background", what, timeout, last)
 	}

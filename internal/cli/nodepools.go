@@ -385,7 +385,7 @@ func (a *app) poolsDeleteCmd(cluster *string) *cobra.Command {
 			if err := check(r, err, 200, 202); err != nil {
 				return err
 			}
-			fmt.Fprintf(a.out, "Node pool %s is being deleted.\n", p.pool.Name)
+			fmt.Fprintf(a.errOut, "Node pool %s is being deleted.\n", p.pool.Name)
 			if !wait.on {
 				return nil
 			}

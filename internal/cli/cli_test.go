@@ -288,3 +288,17 @@ func TestSavedTokenStaysWithItsEndpoint(t *testing.T) {
 		t.Errorf("requests reached the other endpoint")
 	}
 }
+
+func TestVersionReached(t *testing.T) {
+	for _, c := range []struct {
+		observed, target string
+		want             bool
+	}{
+		{"v1.34.2", "1.34", true}, {"1.34.2", "1.34.2", true}, {"v1.33.9", "1.34", false},
+		{"v1.340.0", "1.34", false}, {"", "1.34", false},
+	} {
+		if got := versionReached(c.observed, c.target); got != c.want {
+			t.Errorf("versionReached(%q, %q) = %v", c.observed, c.target, got)
+		}
+	}
+}

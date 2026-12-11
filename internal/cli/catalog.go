@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 
@@ -46,7 +47,16 @@ func (a *app) orgsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// The saved organization belongs to the saved endpoint (see
+			// config.Resolve): never pair this endpoint's organization with
+			// another endpoint's saved token.
 			f := a.file
+			if !config.SameEndpoint(cmp.Or(f.Endpoint, config.DefaultEndpoint), a.s.Endpoint) {
+				if f.Token != "" {
+					return fmt.Errorf("the saved token is for %s, not %s; sign in there first with: norkeel --endpoint %s auth login", cmp.Or(f.Endpoint, config.DefaultEndpoint), a.s.Endpoint, a.s.Endpoint)
+				}
+				f.Endpoint = a.s.Endpoint
+			}
 			f.OrganizationID = o.Id.String()
 			if err := config.Save(a.cfgPath, f); err != nil {
 				return err
