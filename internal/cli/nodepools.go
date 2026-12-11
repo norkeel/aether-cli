@@ -85,6 +85,13 @@ func poolStatus(p client.NodePool) string {
 	return string(p.Status)
 }
 
+// poolSuspendedErr explains a pool suspended for an unpaid invoice: it runs
+// no nodes and cannot be changed until the invoice is paid.
+func poolSuspendedErr(p client.NodePool) error {
+	return fmt.Errorf("node pool %s is suspended for an unpaid invoice since %s: it runs no nodes and cannot be changed until the invoice is paid in the Bridge",
+		p.Name, p.SuspendedAt.Format(time.RFC3339))
+}
+
 func (a *app) printPool(p client.NodePool) error {
 	return a.printObject(p, func() [][2]string { return poolFields(p) })
 }
@@ -294,6 +301,11 @@ func (a *app) waitPool(ctx context.Context, p poolRef, timeout time.Duration) (c
 			return "", false, err
 		}
 		pool = *r.JSON200
+		// A pool suspended for an unpaid invoice runs no nodes until the
+		// invoice is paid: waiting for it would only run into the timeout.
+		if pool.SuspendedAt != nil {
+			return "", false, poolSuspendedErr(pool)
+		}
 		status := fmt.Sprintf("%s, %d/%d nodes", pool.Status, pool.CurrentNodes, pool.DesiredNodes)
 		switch pool.Status {
 		case client.NodePoolStatusReady:
@@ -323,6 +335,9 @@ range changes. The result must satisfy min <= nodes <= max.`,
 			p, err := a.resolvePool(cmd.Context(), *cluster, args[0])
 			if err != nil {
 				return err
+			}
+			if p.pool.SuspendedAt != nil {
+				return poolSuspendedErr(p.pool)
 			}
 			f := cmd.Flags()
 			var body client.UpdateNodePoolRequest

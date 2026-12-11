@@ -237,11 +237,15 @@ func (a *app) authStatusCmd() *cobra.Command {
 	}
 }
 
-// maskToken shows a token's prefix only: enough to tell two tokens apart in
-// the Bridge's list, not enough to use.
+// maskToken shows the same non-secret prefix the Bridge lists a token by
+// ("norkeel_" and 8 more characters, as the API mints it), so the two can be
+// matched. A token not in that form, or too short for those 8 characters to
+// be a small part of it, is not shown at all.
 func maskToken(t string) string {
-	if len(t) <= 12 {
+	const shown = 8
+	brand, rest, ok := strings.Cut(t, "_")
+	if !ok || brand == "" || len(rest) < 4*shown {
 		return "****"
 	}
-	return t[:12] + "…"
+	return brand + "_" + rest[:shown] + "…"
 }
