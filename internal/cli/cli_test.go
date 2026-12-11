@@ -869,7 +869,7 @@ func TestLegacyStoredEntriesAreRepaired(t *testing.T) {
 		if got := h.api.network(c.Id).AuthorizedCidrs; !slices.Equal(got, tc.want) {
 			t.Errorf("%v: stored %v, want %v", tc.args, got, tc.want)
 		}
-		if tc.args[1] != "remove" && !strings.Contains(errOut, `rewriting the stored entry "192.0.2.1" as 192.0.2.1/32`) {
+		if tc.args[1] != "remove" && !strings.Contains(errOut, `rewrote the stored entry "192.0.2.1" as 192.0.2.1/32`) {
 			t.Errorf("%v: stderr %q", tc.args, errOut)
 		}
 	}
@@ -879,5 +879,36 @@ func TestLegacyStoredEntriesAreRepaired(t *testing.T) {
 	h.api.networks[c.Id].AuthorizedCidrs = []string{"10.0.0.1/8"}
 	if _, errOut, code := h.run("network", "set", "web", "10.0.0.0/8"); code != 0 || !strings.Contains(errOut, "No change.") {
 		t.Errorf("valid list: exit %d, stderr %q", code, errOut)
+	}
+}
+
+// A list that also keeps an entry no repair fixes is refused by the API on
+// any write, so an edit that changes no network sends nothing, as before.
+func TestNoRepairOnlyWriteWithUnrepairableEntry(t *testing.T) {
+	for _, args := range [][]string{
+		{"network", "allow", "web", "192.0.2.1"},
+		{"network", "remove", "web", "203.0.113.0/24"},
+	} {
+		h := newHarness(t).signedIn()
+		c := h.api.addCluster("web", false)
+		h.api.networks[c.Id].AuthorizedCidrs = []string{"192.0.2.1", "office-vpn", "192.0.2.1"}
+		_, errOut, code := h.run(args...)
+		if code != 0 || !strings.Contains(errOut, "No change.") {
+			t.Errorf("%v: exit %d, stderr %q", args, code, errOut)
+		}
+		if b := h.api.body("PUT", "/clusters/"+c.Id.String()+"/network"); b != nil {
+			t.Errorf("%v: sent %s", args, b)
+		}
+	}
+}
+
+// A zone holding a slash is a CIDR with a zone: it is refused, not read as a
+// single host, and a stored one is not "repaired" into one.
+func TestZonedCIDRIsNoNetwork(t *testing.T) {
+	if got, err := parseCIDR("2001:db8::%x/32"); err == nil {
+		t.Errorf("parseCIDR = %q, want an error", got)
+	}
+	if out, repaired := repairStored([]string{"2001:db8::%x/32"}); len(repaired) != 0 || !slices.Equal(out, []string{"2001:db8::%x/32"}) {
+		t.Errorf("repairStored = %v, %v", out, repaired)
 	}
 }
