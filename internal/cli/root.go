@@ -113,20 +113,39 @@ func (a *app) setup() error {
 
 func (a *app) userAgent() string { return "norkeel-cli/" + a.version }
 
-// client returns the API client; it needs a token.
+// apiClient returns the API client, built once from the settings. It sends
+// the token when there is one; public endpoints need none.
+func (a *app) apiClient() (*client.ClientWithResponses, error) {
+	if a.api == nil {
+		c, err := apiclient.New(a.s.Endpoint, a.s.Token, a.userAgent())
+		if err != nil {
+			return nil, err
+		}
+		a.api = c
+	}
+	return a.api, nil
+}
+
+// client returns the API client for calls that need a token.
 func (a *app) client() (*client.ClientWithResponses, error) {
-	if a.api != nil {
-		return a.api, nil
-	}
 	if a.s.Token == "" {
-		return nil, errors.New("not signed in: run `norkeel auth login`, or set " + config.EnvToken)
+		msg := "not signed in: run `norkeel auth login`, or set " + config.EnvToken
+		if a.s.SavedEndpoint != "" {
+			msg += fmt.Sprintf(" (the saved token is for %s, not %s)", a.s.SavedEndpoint, a.s.Endpoint)
+		}
+		return nil, errors.New(msg)
 	}
-	c, err := apiclient.New(a.s.Endpoint, a.s.Token, a.userAgent())
+	return a.apiClient()
+}
+
+// scope returns the client and organization an organization's call needs.
+func (a *app) scope(ctx context.Context) (*client.ClientWithResponses, uuid.UUID, error) {
+	c, err := a.client()
 	if err != nil {
-		return nil, err
+		return nil, uuid.Nil, err
 	}
-	a.api = c
-	return c, nil
+	org, err := a.orgID(ctx)
+	return c, org, err
 }
 
 // orgID resolves the organization: --org / env / settings file (an id or a
@@ -144,13 +163,9 @@ func (a *app) orgID(ctx context.Context) (uuid.UUID, error) {
 		return uuid.Nil, err
 	}
 	if want := a.s.OrganizationID; want != "" {
-		for _, o := range orgs {
-			if o.Slug == want {
-				a.org = o.Id
-				return o.Id, nil
-			}
-		}
-		return uuid.Nil, fmt.Errorf("no organization %q for this token; see `norkeel orgs list`", want)
+		o, err := findOrg(orgs, want)
+		a.org = o.Id
+		return o.Id, err
 	}
 	switch len(orgs) {
 	case 1:
@@ -162,20 +177,44 @@ func (a *app) orgID(ctx context.Context) (uuid.UUID, error) {
 	return uuid.Nil, errors.New("this token sees several organizations: pick one with --org, or `norkeel orgs use <slug>`")
 }
 
+// findOrg picks an organization by id or slug.
+func findOrg(orgs []client.Organization, ref string) (client.Organization, error) {
+	for _, o := range orgs {
+		if o.Id.String() == ref || o.Slug == ref {
+			return o, nil
+		}
+	}
+	return client.Organization{}, fmt.Errorf("no organization %q for this token; see `norkeel orgs list`", ref)
+}
+
 func (a *app) listOrgs(ctx context.Context) ([]client.Organization, error) {
 	c, err := a.client()
 	if err != nil {
 		return nil, err
 	}
-	var all []client.Organization
+	return paginate(func(cursor *client.Cursor) ([]client.Organization, *string, error) {
+		r, err := c.ListOrganizationsWithResponse(ctx, &client.ListOrganizationsParams{Cursor: cursor, Limit: &pageSize})
+		if err := check(r, err, 200); err != nil {
+			return nil, nil, err
+		}
+		return r.JSON200.Items, r.JSON200.NextCursor, nil
+	})
+}
+
+// pageSize is the largest page the API serves, to keep round trips down.
+var pageSize client.Limit = 100
+
+// paginate collects every page of a list endpoint.
+func paginate[T any](fetch func(*client.Cursor) ([]T, *string, error)) ([]T, error) {
+	var all []T
 	var cursor *client.Cursor
 	for {
-		r, err := c.ListOrganizationsWithResponse(ctx, &client.ListOrganizationsParams{Cursor: cursor})
-		if err := check(r, err, 200); err != nil {
+		items, next, err := fetch(cursor)
+		if err != nil {
 			return nil, err
 		}
-		all = append(all, r.JSON200.Items...)
-		if cursor, err = nextCursor(r.JSON200.NextCursor); err != nil || cursor == nil {
+		all = append(all, items...)
+		if cursor, err = nextCursor(next); err != nil || cursor == nil {
 			return all, err
 		}
 	}
@@ -184,7 +223,8 @@ func (a *app) listOrgs(ctx context.Context) ([]client.Organization, error) {
 // check returns nil when a generated client call succeeded with one of the
 // wanted statuses, and the call's error or an *apiclient.Error otherwise.
 // Every generated response has HTTPResponse and Body fields; reading them by
-// reflection keeps each call site to one line.
+// reflection keeps each call site to one line (the generated getters expose
+// no headers, and the error needs X-Request-ID).
 func check(r any, err error, want ...int) error {
 	if err != nil {
 		return err
@@ -198,7 +238,7 @@ func check(r any, err error, want ...int) error {
 	}
 	hr, _ := v.FieldByName("HTTPResponse").Interface().(*http.Response)
 	b, _ := v.FieldByName("Body").Interface().([]byte)
-	return apiclient.Check(hr, b, nil, want...)
+	return apiclient.Check(hr, b, want...)
 }
 
 func nextCursor(s *string) (*client.Cursor, error) {
@@ -214,6 +254,15 @@ func nextCursor(s *string) (*client.Cursor, error) {
 
 func (a *app) print(data any, t output.Table) error {
 	return output.Print(a.out, a.flagOutput, data, t)
+}
+
+// printObject prints one object: data as JSON or YAML, or the label/value
+// pairs for the table format.
+func (a *app) printObject(data any, pairs func() [][2]string) error {
+	if a.flagOutput != "table" {
+		return a.print(data, output.Table{})
+	}
+	return output.Fields(a.out, pairs())
 }
 
 func str(p *string) string {

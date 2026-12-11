@@ -76,9 +76,13 @@ cluster gets its admin kubeconfig unless you pass `--via-api`.
 | Settings file|              | `NORKEEL_CONFIG`          | see *Sign in*             |
 
 A flag wins over the environment, which wins over the settings file.
-`norkeel orgs use <slug>` saves a default organization. `--endpoint` given to
-`auth login` is saved too, so `norkeel --endpoint https://dev.api.norkeel.com
-auth login` points the CLI at another environment.
+`norkeel orgs use <slug>` saves a default organization.
+
+`auth login` saves the token together with the endpoint it was checked
+against, so `norkeel --endpoint https://dev.api.norkeel.com auth login` points
+the CLI at another environment. The saved token is only ever sent to that
+endpoint: with `--endpoint` or `NORKEEL_ENDPOINT` set to another one, sign in
+again or set `NORKEEL_API_TOKEN`.
 
 The token is only ever sent over https (plain http is accepted for
 `localhost` only, for a local API).

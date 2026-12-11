@@ -8,10 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 
-	"github.com/norkeel/aether-cli/internal/apiclient"
 	"github.com/norkeel/aether-cli/internal/client"
 	"github.com/norkeel/aether-cli/internal/output"
 )
@@ -30,47 +28,40 @@ func (a *app) nodePoolsCmd() *cobra.Command {
 	return cmd
 }
 
-// poolRef is a resolved node pool and the ids to address it by.
+// poolRef is a resolved node pool and the cluster it belongs to.
 type poolRef struct {
-	c       *client.ClientWithResponses
-	org     uuid.UUID
-	cluster client.Cluster
-	pool    client.NodePool
+	target
+	pool client.NodePool
 }
 
-func (a *app) listPools(ctx context.Context, c *client.ClientWithResponses, org, cluster uuid.UUID) ([]client.NodePool, error) {
-	var all []client.NodePool
-	var cursor *client.Cursor
-	for {
-		r, err := c.ListNodePoolsWithResponse(ctx, org, cluster, &client.ListNodePoolsParams{Cursor: cursor})
+func (a *app) listPools(ctx context.Context, t target) ([]client.NodePool, error) {
+	return paginate(func(cursor *client.Cursor) ([]client.NodePool, *string, error) {
+		r, err := t.c.ListNodePoolsWithResponse(ctx, t.org, t.cluster.Id, &client.ListNodePoolsParams{Cursor: cursor, Limit: &pageSize})
 		if err := check(r, err, 200); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		all = append(all, r.JSON200.Items...)
-		if cursor, err = nextCursor(r.JSON200.NextCursor); err != nil || cursor == nil {
-			return all, err
-		}
-	}
+		return r.JSON200.Items, r.JSON200.NextCursor, nil
+	})
 }
 
 // resolvePool finds a pool of the cluster by id or by name (pool names are
 // unique within a cluster).
-func (a *app) resolvePool(cmd *cobra.Command, clusterRef, ref string) (poolRef, error) {
-	ctx := cmd.Context()
-	c, org, cl, err := a.resolveCluster(cmd, clusterRef)
+func (a *app) resolvePool(ctx context.Context, clusterRef, ref string) (poolRef, error) {
+	t, err := a.resolveCluster(ctx, clusterRef)
 	if err != nil {
 		return poolRef{}, err
 	}
-	pools, err := a.listPools(ctx, c, org, cl.Id)
+	pools, err := a.listPools(ctx, t)
 	if err != nil {
 		return poolRef{}, err
 	}
 	for _, p := range pools {
 		if p.Name == ref || p.Id.String() == ref {
-			return poolRef{c, org, cl, p}, nil
+			return poolRef{t, p}, nil
 		}
 	}
-	return poolRef{}, fmt.Errorf("cluster %s has no node pool %q; see `norkeel nodepools list -c %s`", cl.Name, ref, cl.Name)
+	name := t.cluster.Name
+	return poolRef{}, fmt.Errorf("cluster %s has no node pool %q; see `norkeel nodepools list -c %s`", name, ref, name)
 }
 
 func poolTable(ps []client.NodePool) output.Table {
@@ -95,9 +86,10 @@ func poolStatus(p client.NodePool) string {
 }
 
 func (a *app) printPool(p client.NodePool) error {
-	if a.flagOutput != "table" {
-		return a.print(p, output.Table{})
-	}
+	return a.printObject(p, func() [][2]string { return poolFields(p) })
+}
+
+func poolFields(p client.NodePool) [][2]string {
 	pairs := [][2]string{
 		{"ID", p.Id.String()},
 		{"Name", p.Name},
@@ -123,7 +115,7 @@ func (a *app) printPool(p client.NodePool) error {
 		}
 		pairs = append(pairs, [2]string{"Taints", strings.Join(ts, ", ")})
 	}
-	return output.Fields(a.out, pairs)
+	return pairs
 }
 
 func (a *app) poolsListCmd(cluster *string) *cobra.Command {
@@ -132,11 +124,11 @@ func (a *app) poolsListCmd(cluster *string) *cobra.Command {
 		Short: "List a cluster's node pools",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			c, org, cl, err := a.resolveCluster(cmd, *cluster)
+			t, err := a.resolveCluster(cmd.Context(), *cluster)
 			if err != nil {
 				return err
 			}
-			ps, err := a.listPools(cmd.Context(), c, org, cl.Id)
+			ps, err := a.listPools(cmd.Context(), t)
 			if err != nil {
 				return err
 			}
@@ -151,7 +143,7 @@ func (a *app) poolsGetCmd(cluster *string) *cobra.Command {
 		Short: "Show a node pool, by name or id",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			p, err := a.resolvePool(cmd, *cluster, args[0])
+			p, err := a.resolvePool(cmd.Context(), *cluster, args[0])
 			if err != nil {
 				return err
 			}
@@ -196,6 +188,18 @@ func parseTaint(s string) (client.NodeTaint, error) {
 	return t, nil
 }
 
+func parseTaints(in []string) ([]client.NodeTaint, error) {
+	ts := make([]client.NodeTaint, 0, len(in))
+	for _, s := range in {
+		t, err := parseTaint(s)
+		if err != nil {
+			return nil, err
+		}
+		ts = append(ts, t)
+	}
+	return ts, nil
+}
+
 func formatTaint(t client.NodeTaint) string {
 	if t.Value != nil {
 		return fmt.Sprintf("%s=%s:%s", t.Key, *t.Value, t.Effect)
@@ -207,8 +211,7 @@ func (a *app) poolsCreateCmd(cluster *string) *cobra.Command {
 	var (
 		vcpus, memory, disk, nodes, minNodes, maxNodes int
 		labels, taints                                 []string
-		wait                                           bool
-		timeout                                        time.Duration
+		wait                                           waitOpts
 	)
 	cmd := &cobra.Command{
 		Use:   "create <name>",
@@ -223,7 +226,7 @@ later:  --label tier=web  --taint dedicated=gpu:NoSchedule`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			c, org, cl, err := a.resolveCluster(cmd, *cluster)
+			t, err := a.resolveCluster(ctx, *cluster)
 			if err != nil {
 				return err
 			}
@@ -246,24 +249,20 @@ later:  --label tier=web  --taint dedicated=gpu:NoSchedule`,
 				body.NodeLabels = &m
 			}
 			if len(taints) > 0 {
-				ts := make([]client.NodeTaint, 0, len(taints))
-				for _, s := range taints {
-					t, err := parseTaint(s)
-					if err != nil {
-						return err
-					}
-					ts = append(ts, t)
+				ts, err := parseTaints(taints)
+				if err != nil {
+					return err
 				}
 				body.NodeTaints = &ts
 			}
-			r, err := c.CreateNodePoolWithResponse(ctx, org, cl.Id, body)
+			r, err := t.c.CreateNodePoolWithResponse(ctx, t.org, t.cluster.Id, body)
 			if err := check(r, err, 202); err != nil {
 				return err
 			}
 			p := *r.JSON202
-			fmt.Fprintf(a.errOut, "Node pool %s accepted on cluster %s.\n", p.Name, cl.Name)
-			if wait {
-				if p, err = a.waitPool(ctx, poolRef{c, org, cl, p}, timeout); err != nil {
+			fmt.Fprintf(a.errOut, "Node pool %s accepted on cluster %s.\n", p.Name, t.cluster.Name)
+			if wait.on {
+				if p, err = a.waitPool(ctx, poolRef{t, p}, wait.timeout); err != nil {
 					return err
 				}
 			}
@@ -282,7 +281,7 @@ later:  --label tier=web  --taint dedicated=gpu:NoSchedule`,
 	for _, n := range []string{"vcpus", "memory", "disk"} {
 		_ = cmd.MarkFlagRequired(n)
 	}
-	waitFlags(cmd, &wait, &timeout, "the pool is ready")
+	waitFlags(cmd, &wait, "the pool is ready")
 	return cmd
 }
 
@@ -310,8 +309,7 @@ func (a *app) waitPool(ctx context.Context, p poolRef, timeout time.Duration) (c
 func (a *app) poolsScaleCmd(cluster *string) *cobra.Command {
 	var (
 		nodes, minNodes, maxNodes int
-		wait                      bool
-		timeout                   time.Duration
+		wait                      waitOpts
 	)
 	cmd := &cobra.Command{
 		Use:   "scale <pool>",
@@ -322,14 +320,11 @@ range changes. The result must satisfy min <= nodes <= max.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			p, err := a.resolvePool(cmd, *cluster, args[0])
+			p, err := a.resolvePool(cmd.Context(), *cluster, args[0])
 			if err != nil {
 				return err
 			}
 			f := cmd.Flags()
-			if !f.Changed("nodes") && !f.Changed("min-nodes") && !f.Changed("max-nodes") {
-				return fmt.Errorf("give --nodes, --min-nodes or --max-nodes")
-			}
 			var body client.UpdateNodePoolRequest
 			fixed := p.pool.MinNodes == p.pool.MaxNodes
 			if f.Changed("nodes") {
@@ -351,8 +346,8 @@ range changes. The result must satisfy min <= nodes <= max.`,
 				return err
 			}
 			p.pool = *r.JSON200
-			if wait {
-				if p.pool, err = a.waitPool(ctx, p, timeout); err != nil {
+			if wait.on {
+				if p.pool, err = a.waitPool(ctx, p, wait.timeout); err != nil {
 					return err
 				}
 			}
@@ -363,14 +358,15 @@ range changes. The result must satisfy min <= nodes <= max.`,
 	f.IntVar(&nodes, "nodes", 0, "desired number of nodes")
 	f.IntVar(&minNodes, "min-nodes", 0, "autoscaling minimum")
 	f.IntVar(&maxNodes, "max-nodes", 0, "autoscaling maximum")
-	waitFlags(cmd, &wait, &timeout, "the pool is ready")
+	cmd.MarkFlagsOneRequired("nodes", "min-nodes", "max-nodes")
+	waitFlags(cmd, &wait, "the pool is ready")
 	return cmd
 }
 
 func (a *app) poolsDeleteCmd(cluster *string) *cobra.Command {
 	var (
-		yes, wait bool
-		timeout   time.Duration
+		yes  bool
+		wait waitOpts
 	)
 	cmd := &cobra.Command{
 		Use:   "delete <pool>",
@@ -378,7 +374,7 @@ func (a *app) poolsDeleteCmd(cluster *string) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			p, err := a.resolvePool(cmd, *cluster, args[0])
+			p, err := a.resolvePool(cmd.Context(), *cluster, args[0])
 			if err != nil {
 				return err
 			}
@@ -390,22 +386,19 @@ func (a *app) poolsDeleteCmd(cluster *string) *cobra.Command {
 				return err
 			}
 			fmt.Fprintf(a.out, "Node pool %s is being deleted.\n", p.pool.Name)
-			if !wait {
+			if !wait.on {
 				return nil
 			}
-			return a.poll(ctx, "node pool "+p.pool.Name, timeout, func(ctx context.Context) (string, bool, error) {
+			return a.waitGone(ctx, "node pool "+p.pool.Name, wait.timeout, func(ctx context.Context) (string, error) {
 				r, err := p.c.GetNodePoolWithResponse(ctx, p.org, p.cluster.Id, p.pool.Id)
 				if err := check(r, err, 200); err != nil {
-					if apiclient.IsNotFound(err) {
-						return "deleted", true, nil
-					}
-					return "", false, err
+					return "", err
 				}
-				return string(r.JSON200.Status), false, nil
+				return string(r.JSON200.Status), nil
 			})
 		},
 	}
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "do not ask for confirmation")
-	waitFlags(cmd, &wait, &timeout, "the pool is gone")
+	waitFlags(cmd, &wait, "the pool is gone")
 	return cmd
 }

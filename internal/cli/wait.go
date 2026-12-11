@@ -9,16 +9,24 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/norkeel/aether-cli/internal/apiclient"
 )
 
 // defaultWaitTimeout bounds --wait. Cluster creation normally takes minutes;
 // half an hour covers a slow region without hanging a script forever.
 const defaultWaitTimeout = 30 * time.Minute
 
+// waitOpts are the --wait and --timeout flags.
+type waitOpts struct {
+	on      bool
+	timeout time.Duration
+}
+
 // waitFlags adds --wait and --timeout to cmd.
-func waitFlags(cmd *cobra.Command, wait *bool, timeout *time.Duration, what string) {
-	cmd.Flags().BoolVar(wait, "wait", false, "wait until "+what)
-	cmd.Flags().DurationVar(timeout, "timeout", defaultWaitTimeout, "how long --wait waits")
+func waitFlags(cmd *cobra.Command, w *waitOpts, what string) {
+	cmd.Flags().BoolVar(&w.on, "wait", false, "wait until "+what)
+	cmd.Flags().DurationVar(&w.timeout, "timeout", defaultWaitTimeout, "how long --wait waits")
 }
 
 // poll calls step every pollInterval until it reports done, returns an
@@ -30,25 +38,36 @@ func (a *app) poll(ctx context.Context, what string, timeout time.Duration, step
 	last := ""
 	for {
 		status, done, err := step(ctx)
-		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
-				return fmt.Errorf("gave up waiting for %s after %s (last status %q); the operation goes on in the background", what, timeout, last)
-			}
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
 			return err
 		}
-		if status != last {
-			fmt.Fprintf(a.errOut, "%s: %s\n", what, status)
-			last = status
+		if err == nil {
+			if status != last {
+				fmt.Fprintf(a.errOut, "%s: %s\n", what, status)
+				last = status
+			}
+			if done {
+				return nil
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(a.pollInterval):
+				continue
+			}
 		}
-		if done {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("gave up waiting for %s after %s (last status %q); the operation goes on in the background", what, timeout, last)
-		case <-time.After(a.pollInterval):
-		}
+		return fmt.Errorf("gave up waiting for %s after %s (last status %q); the operation goes on in the background", what, timeout, last)
 	}
+}
+
+// waitGone polls get until the API answers 404.
+func (a *app) waitGone(ctx context.Context, what string, timeout time.Duration, get func(context.Context) (status string, err error)) error {
+	return a.poll(ctx, what, timeout, func(ctx context.Context) (string, bool, error) {
+		status, err := get(ctx)
+		if apiclient.IsNotFound(err) {
+			return "deleted", true, nil
+		}
+		return status, false, err
+	})
 }
 
 // confirm asks the user to type name before a delete. --yes skips it; without

@@ -1,12 +1,12 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 
-	"github.com/norkeel/aether-cli/internal/apiclient"
 	"github.com/norkeel/aether-cli/internal/client"
 	"github.com/norkeel/aether-cli/internal/config"
 	"github.com/norkeel/aether-cli/internal/output"
@@ -42,18 +42,17 @@ func (a *app) orgsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			for _, o := range orgs {
-				if o.Id.String() == args[0] || o.Slug == args[0] {
-					f := a.file
-					f.OrganizationID = o.Id.String()
-					if err := config.Save(a.cfgPath, f); err != nil {
-						return err
-					}
-					fmt.Fprintf(a.out, "Default organization: %s (%s)\n", o.Name, o.Slug)
-					return nil
-				}
+			o, err := findOrg(orgs, args[0])
+			if err != nil {
+				return err
 			}
-			return fmt.Errorf("no organization %q for this token; see `norkeel orgs list`", args[0])
+			f := a.file
+			f.OrganizationID = o.Id.String()
+			if err := config.Save(a.cfgPath, f); err != nil {
+				return err
+			}
+			fmt.Fprintf(a.out, "Default organization: %s (%s)\n", o.Name, o.Slug)
+			return nil
 		},
 	})
 	return cmd
@@ -89,7 +88,7 @@ func (a *app) versionsCmd() *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			// Public endpoint: no token needed.
-			c, err := apiclient.New(a.s.Endpoint, a.s.Token, a.userAgent())
+			c, err := a.apiClient()
 			if err != nil {
 				return err
 			}
@@ -116,27 +115,29 @@ func yesNo(b bool) string {
 	return "no"
 }
 
+// target is a resolved cluster plus the client and organization to call it with.
+type target struct {
+	c       *client.ClientWithResponses
+	org     uuid.UUID
+	cluster client.Cluster
+}
+
 // resolveCluster finds a cluster by id or by exact name.
-func (a *app) resolveCluster(cmd *cobra.Command, ref string) (*client.ClientWithResponses, uuid.UUID, client.Cluster, error) {
-	ctx := cmd.Context()
-	c, err := a.client()
+func (a *app) resolveCluster(ctx context.Context, ref string) (target, error) {
+	c, org, err := a.scope(ctx)
 	if err != nil {
-		return nil, uuid.Nil, client.Cluster{}, err
-	}
-	org, err := a.orgID(ctx)
-	if err != nil {
-		return nil, uuid.Nil, client.Cluster{}, err
+		return target{}, err
 	}
 	if id, perr := uuid.Parse(ref); perr == nil {
 		r, err := c.GetClusterWithResponse(ctx, org, id)
 		if err := check(r, err, 200); err != nil {
-			return nil, uuid.Nil, client.Cluster{}, err
+			return target{}, err
 		}
-		return c, org, *r.JSON200, nil
+		return target{c, org, *r.JSON200}, nil
 	}
-	all, err := a.listClusters(cmd, nil)
+	all, err := a.listClusters(ctx, nil)
 	if err != nil {
-		return nil, uuid.Nil, client.Cluster{}, err
+		return target{}, err
 	}
 	var found []client.Cluster
 	for _, cl := range all {
@@ -146,33 +147,23 @@ func (a *app) resolveCluster(cmd *cobra.Command, ref string) (*client.ClientWith
 	}
 	switch len(found) {
 	case 1:
-		return c, org, found[0], nil
+		return target{c, org, found[0]}, nil
 	case 0:
-		return nil, uuid.Nil, client.Cluster{}, fmt.Errorf("no cluster named %q; see `norkeel clusters list`", ref)
+		return target{}, fmt.Errorf("no cluster named %q; see `norkeel clusters list`", ref)
 	}
-	return nil, uuid.Nil, client.Cluster{}, fmt.Errorf("%d clusters are named %q; use the cluster id instead", len(found), ref)
+	return target{}, fmt.Errorf("%d clusters are named %q; use the cluster id instead", len(found), ref)
 }
 
-func (a *app) listClusters(cmd *cobra.Command, status *client.ClusterStatus) ([]client.Cluster, error) {
-	ctx := cmd.Context()
-	c, err := a.client()
+func (a *app) listClusters(ctx context.Context, status *client.ClusterStatus) ([]client.Cluster, error) {
+	c, org, err := a.scope(ctx)
 	if err != nil {
 		return nil, err
 	}
-	org, err := a.orgID(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var all []client.Cluster
-	var cursor *client.Cursor
-	for {
-		r, err := c.ListClustersWithResponse(ctx, org, &client.ListClustersParams{Cursor: cursor, Status: status})
+	return paginate(func(cursor *client.Cursor) ([]client.Cluster, *string, error) {
+		r, err := c.ListClustersWithResponse(ctx, org, &client.ListClustersParams{Cursor: cursor, Limit: &pageSize, Status: status})
 		if err := check(r, err, 200); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		all = append(all, r.JSON200.Items...)
-		if cursor, err = nextCursor(r.JSON200.NextCursor); err != nil || cursor == nil {
-			return all, err
-		}
-	}
+		return r.JSON200.Items, r.JSON200.NextCursor, nil
+	})
 }

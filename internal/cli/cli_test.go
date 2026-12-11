@@ -222,7 +222,7 @@ func TestNodePoolScaleFixedPoolMovesRange(t *testing.T) {
 	if auto.MinNodes != 1 || auto.DesiredNodes != 3 || auto.MaxNodes != 5 {
 		t.Errorf("autoscaling pool = %d/%d/%d, want 1/3/5", auto.MinNodes, auto.DesiredNodes, auto.MaxNodes)
 	}
-	if _, errOut, code := h.run("nodepools", "scale", "burst", "-c", "web"); code == 0 || !strings.Contains(errOut, "--nodes") {
+	if _, errOut, code := h.run("nodepools", "scale", "burst", "-c", "web"); code == 0 || !strings.Contains(errOut, "min-nodes") {
 		t.Fatalf("no count: exit %d, stderr %q", code, errOut)
 	}
 	if _, errOut, code := h.run("nodepools", "list"); code == 0 || !strings.Contains(errOut, "cluster") {
@@ -254,5 +254,37 @@ func TestOutputFormatValidated(t *testing.T) {
 	h := newHarness(t).signedIn()
 	if _, errOut, code := h.run("regions", "-o", "xml"); code == 0 || !strings.Contains(errOut, "--output") {
 		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+}
+
+func TestAuthStatusWithOrgID(t *testing.T) {
+	h := newHarness(t).signedIn()
+	h.env["NORKEEL_ORGANIZATION_ID"] = h.api.org.Id.String()
+	out, errOut, code := h.run("auth", "status")
+	if code != 0 || !strings.Contains(out, "Acme (acme") || strings.Contains(out, testToken) {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
+	}
+	out, _, code = h.run("auth", "status", "-o", "json")
+	var st map[string]any
+	if code != 0 || json.Unmarshal([]byte(out), &st) != nil || st["organization"] == nil {
+		t.Fatalf("json status: exit %d, %q", code, out)
+	}
+}
+
+func TestSavedTokenStaysWithItsEndpoint(t *testing.T) {
+	h := newHarness(t)
+	h.stdin = testToken + "\n"
+	if _, errOut, code := h.run("auth", "login", "--with-token"); code != 0 {
+		t.Fatalf("login: exit %d: %s", code, errOut)
+	}
+	// Another endpoint must not receive the saved token.
+	other := newFakeAPI(t)
+	h.env["NORKEEL_ENDPOINT"] = other.srv.URL
+	_, errOut, code := h.run("clusters", "list")
+	if code == 0 || !strings.Contains(errOut, "the saved token is for "+h.api.srv.URL) {
+		t.Fatalf("other endpoint: exit %d, stderr %q", code, errOut)
+	}
+	if other.requests != 0 {
+		t.Errorf("requests reached the other endpoint")
 	}
 }

@@ -72,3 +72,19 @@ func TestLoadMissingIsEmpty(t *testing.T) {
 		t.Fatalf("%+v, %v", f, err)
 	}
 }
+
+func TestSavedTokenOnlyForItsEndpoint(t *testing.T) {
+	getenv := func(string) string { return "" }
+	f := File{Endpoint: "https://api.example/", Token: "t", OrganizationID: "o"}
+	if s := Resolve("https://api.example", "", getenv, f); s.Token != "t" || s.OrganizationID != "o" {
+		t.Errorf("same endpoint: %+v", s)
+	}
+	s := Resolve("https://dev.example", "", getenv, f)
+	if s.Token != "" || s.OrganizationID != "" || s.SavedEndpoint != "https://api.example/" {
+		t.Errorf("other endpoint: %+v", s)
+	}
+	// A file without an endpoint was saved for the default one.
+	if s := Resolve("", "", getenv, File{Token: "t"}); s.Token != "t" {
+		t.Errorf("default endpoint: %+v", s)
+	}
+}

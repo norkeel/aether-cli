@@ -34,6 +34,8 @@ type fakeAPI struct {
 	getsUntilGone map[uuid.UUID]int
 	// bodies records each write request body by "METHOD path".
 	bodies map[string][]byte
+	// requests counts every request served.
+	requests int
 }
 
 func newFakeAPI(t *testing.T) *fakeAPI {
@@ -87,6 +89,7 @@ func apiError(w http.ResponseWriter, status int, code, msg string) {
 func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.requests++
 	if r.URL.Path == "/api/v1/k8s-versions" {
 		writeJSON(w, 200, client.K8sVersionList{Items: []client.K8sVersionInfo{{Version: "1.33", Patch: "1.33.4", Label: client.Stable}}})
 		return

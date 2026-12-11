@@ -35,18 +35,19 @@ Either way the cluster's authorized networks apply: see  norkeel network.
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			c, org, cl, err := a.resolveCluster(cmd, args[0])
+			t, err := a.resolveCluster(ctx, args[0])
 			if err != nil {
 				return err
 			}
+			cl := t.cluster
 			// The raw calls, not the WithResponse ones: the generated parser
 			// decodes the YAML body into a Go string and fails on every real
 			// kubeconfig, which is a mapping.
-			get := c.GetKubeconfig
+			get := t.c.GetKubeconfig
 			if viaAPI || endpointKind(cl) == "private" {
-				get = c.GetProxyKubeconfig
+				get = t.c.GetProxyKubeconfig
 			}
-			hr, err := get(ctx, org, cl.Id)
+			hr, err := get(ctx, t.org, cl.Id)
 			if err != nil {
 				return err
 			}
@@ -55,7 +56,7 @@ Either way the cluster's authorized networks apply: see  norkeel network.
 			if err != nil {
 				return err
 			}
-			if err := apiclient.Check(hr, body, nil, 200); err != nil {
+			if err := apiclient.Check(hr, body, 200); err != nil {
 				return err
 			}
 			if len(body) == 0 {

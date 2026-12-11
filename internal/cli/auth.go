@@ -10,9 +10,8 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
-	"github.com/norkeel/aether-cli/internal/apiclient"
+	"github.com/norkeel/aether-cli/internal/client"
 	"github.com/norkeel/aether-cli/internal/config"
-	"github.com/norkeel/aether-cli/internal/output"
 )
 
 func stdinIsTerminal() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
@@ -40,7 +39,8 @@ The token is checked against the API, then saved in the settings file
 scripts:  norkeel auth login --with-token < token.txt
 
 When the token sees exactly one organization, it becomes the default.
---endpoint is saved too, so  norkeel --endpoint https://dev.api.norkeel.com auth login
+The token is saved with the endpoint it was checked against and is only
+sent there, so  norkeel --endpoint https://dev.api.norkeel.com auth login
 signs in to dev.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -48,24 +48,21 @@ signs in to dev.`,
 			if err != nil {
 				return err
 			}
-			c, err := apiclient.New(a.s.Endpoint, token, a.userAgent())
-			if err != nil {
-				return err
-			}
-			a.api, a.s.Token = c, token
+			a.s.Token = token
 			orgs, err := a.listOrgs(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("the token was not accepted by %s: %w", a.s.Endpoint, err)
 			}
-			f := a.file
-			f.Token = token
-			if a.flagEndpoint != "" {
-				f.Endpoint = a.flagEndpoint
-			}
-			if a.flagOrg != "" {
+			// The token is saved with the endpoint it was checked against,
+			// and is only used for that endpoint.
+			f := config.File{Endpoint: a.s.Endpoint, Token: token}
+			switch {
+			case a.flagOrg != "":
 				f.OrganizationID = a.flagOrg
-			} else if len(orgs) == 1 {
+			case len(orgs) == 1:
 				f.OrganizationID = orgs[0].Id.String()
+			case config.SameEndpoint(a.file.Endpoint, a.s.Endpoint):
+				f.OrganizationID = a.file.OrganizationID
 			}
 			if err := config.Save(a.cfgPath, f); err != nil {
 				return err
@@ -138,24 +135,43 @@ func (a *app) authStatusCmd() *cobra.Command {
 		Short: "Show the endpoint, where the token comes from, and the organization",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			pairs := [][2]string{{"Endpoint", a.s.Endpoint}, {"Settings file", a.cfgPath}}
-			if a.s.Token == "" {
-				pairs = append(pairs, [2]string{"Token", "none (run `norkeel auth login`)"})
-				return output.Fields(a.out, pairs)
+			st := struct {
+				Endpoint     string               `json:"endpoint"`
+				SettingsFile string               `json:"settings_file"`
+				Token        string               `json:"token,omitempty"`
+				TokenSource  string               `json:"token_source,omitempty"`
+				Organization *client.Organization `json:"organization,omitempty"`
+			}{Endpoint: a.s.Endpoint, SettingsFile: a.cfgPath}
+			pairs := func() [][2]string {
+				p := [][2]string{{"Endpoint", st.Endpoint}, {"Settings file", st.SettingsFile}}
+				switch {
+				case st.Token != "":
+					p = append(p, [2]string{"Token", st.Token + " from " + st.TokenSource})
+				case a.s.SavedEndpoint != "":
+					p = append(p, [2]string{"Token", "none for this endpoint (the saved token is for " + a.s.SavedEndpoint + ")"})
+				default:
+					p = append(p, [2]string{"Token", "none (run `norkeel auth login`)"})
+				}
+				if o := st.Organization; o != nil {
+					p = append(p, [2]string{"Organization", fmt.Sprintf("%s (%s, %s)", o.Name, o.Slug, o.Id)})
+				}
+				return p
 			}
-			pairs = append(pairs, [2]string{"Token", maskToken(a.s.Token) + " from " + a.s.TokenSource})
-			id, err := a.orgID(cmd.Context())
+			if a.s.Token == "" {
+				return a.printObject(st, pairs)
+			}
+			st.Token, st.TokenSource = maskToken(a.s.Token), a.s.TokenSource
+			c, id, err := a.scope(cmd.Context())
 			if err != nil {
-				pairs = append(pairs, [2]string{"Organization", err.Error()})
-				_ = output.Fields(a.out, pairs)
+				_ = a.printObject(st, pairs)
 				return err
 			}
-			r, err := a.api.GetOrganizationWithResponse(cmd.Context(), id)
+			r, err := c.GetOrganizationWithResponse(cmd.Context(), id)
 			if err := check(r, err, 200); err != nil {
 				return err
 			}
-			pairs = append(pairs, [2]string{"Organization", fmt.Sprintf("%s (%s, %s)", r.JSON200.Name, r.JSON200.Slug, r.JSON200.Id)})
-			return output.Fields(a.out, pairs)
+			st.Organization = r.JSON200
+			return a.printObject(st, pairs)
 		},
 	}
 }

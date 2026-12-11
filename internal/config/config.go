@@ -7,6 +7,7 @@
 package config
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 // DefaultEndpoint is the production API.
@@ -114,14 +116,26 @@ type Settings struct {
 	OrganizationID string
 	// TokenSource says where the token came from, for `auth status`.
 	TokenSource string
+	// SavedEndpoint is set when the settings file holds a token for another
+	// endpoint than the one resolved, which is therefore not used.
+	SavedEndpoint string
 }
 
 // Resolve picks each setting from flag, environment, file, then default.
+//
+// The saved token and organization belong to the endpoint they were saved
+// with: when --endpoint or the environment points elsewhere they are not
+// used, so a production token is never sent to another API by accident.
 func Resolve(flagEndpoint, flagOrg string, getenv func(string) string, f File) Settings {
-	s := Settings{
-		Endpoint:       first(flagEndpoint, getenv(EnvEndpoint), f.Endpoint, DefaultEndpoint),
-		OrganizationID: first(flagOrg, getenv(EnvOrg), f.OrganizationID),
+	saved := cmp.Or(f.Endpoint, DefaultEndpoint)
+	s := Settings{Endpoint: cmp.Or(flagEndpoint, getenv(EnvEndpoint), saved)}
+	if !SameEndpoint(s.Endpoint, saved) {
+		if f.Token != "" {
+			s.SavedEndpoint = saved
+		}
+		f.Token, f.OrganizationID = "", ""
 	}
+	s.OrganizationID = cmp.Or(flagOrg, getenv(EnvOrg), f.OrganizationID)
 	switch {
 	case getenv(EnvToken) != "":
 		s.Token, s.TokenSource = getenv(EnvToken), "the "+EnvToken+" environment variable"
@@ -131,11 +145,8 @@ func Resolve(flagEndpoint, flagOrg string, getenv func(string) string, f File) S
 	return s
 }
 
-func first(vals ...string) string {
-	for _, v := range vals {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
+// SameEndpoint reports whether two API base URLs are the same, ignoring a
+// trailing slash.
+func SameEndpoint(a, b string) bool {
+	return strings.TrimRight(a, "/") == strings.TrimRight(b, "/")
 }

@@ -58,7 +58,7 @@ func TestRedirectToCleartextRefused(t *testing.T) {
 func TestCheckParsesErrorBody(t *testing.T) {
 	hr := &http.Response{StatusCode: 422, Header: http.Header{"X-Request-Id": {"r1"}}}
 	body := []byte(`{"error":{"code":"validation_error","message":"bad input","details":[{"field":"name","code":"invalid","message":"too long"}]}}`)
-	err := Check(hr, body, nil, 200)
+	err := Check(hr, body, 200)
 	if err == nil {
 		t.Fatal("no error")
 	}
@@ -67,7 +67,7 @@ func TestCheckParsesErrorBody(t *testing.T) {
 			t.Errorf("%q missing %q", err, want)
 		}
 	}
-	if Check(&http.Response{StatusCode: 202}, nil, nil, 200, 202) != nil {
+	if Check(&http.Response{StatusCode: 202}, nil, 200, 202) != nil {
 		t.Error("wanted status reported as error")
 	}
 }

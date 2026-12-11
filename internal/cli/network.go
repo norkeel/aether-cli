@@ -9,7 +9,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/norkeel/aether-cli/internal/client"
-	"github.com/norkeel/aether-cli/internal/output"
 )
 
 func (a *app) networkCmd() *cobra.Command {
@@ -46,9 +45,10 @@ func normalizeCIDRs(in []string) ([]string, error) {
 }
 
 func (a *app) printNetwork(n client.ClusterNetwork) error {
-	if a.flagOutput != "table" {
-		return a.print(n, output.Table{})
-	}
+	return a.printObject(n, func() [][2]string { return networkFields(n) })
+}
+
+func networkFields(n client.ClusterNetwork) [][2]string {
 	allowed := "any address (no restriction)"
 	if len(n.AuthorizedCidrs) > 0 {
 		allowed = strings.Join(n.AuthorizedCidrs, ", ")
@@ -57,17 +57,18 @@ func (a *app) printNetwork(n client.ClusterNetwork) error {
 	if rl := n.ApiServerRateLimit; rl != nil {
 		pairs = append(pairs, [2]string{"Rate limit", fmt.Sprintf("%d connections/s, burst %d", rl.MaxConnectionsPerSecond, rl.Burst)})
 	}
-	return output.Fields(a.out, pairs)
+	return pairs
 }
 
 // updateNetwork reads the cluster's network settings, lets edit change the
 // CIDR list, and writes the result back with the rate limit untouched.
 func (a *app) updateNetwork(cmd *cobra.Command, ref string, allowAny bool, edit func([]string) []string) error {
 	ctx := cmd.Context()
-	c, org, cl, err := a.resolveCluster(cmd, ref)
+	t, err := a.resolveCluster(ctx, ref)
 	if err != nil {
 		return err
 	}
+	c, org, cl := t.c, t.org, t.cluster
 	r, err := c.GetClusterNetworkWithResponse(ctx, org, cl.Id)
 	if err := check(r, err, 200); err != nil {
 		return err
@@ -97,11 +98,11 @@ func (a *app) networkShowCmd() *cobra.Command {
 		Short: "Show a cluster's authorized networks",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			c, org, cl, err := a.resolveCluster(cmd, args[0])
+			t, err := a.resolveCluster(cmd.Context(), args[0])
 			if err != nil {
 				return err
 			}
-			r, err := c.GetClusterNetworkWithResponse(cmd.Context(), org, cl.Id)
+			r, err := t.c.GetClusterNetworkWithResponse(cmd.Context(), t.org, t.cluster.Id)
 			if err := check(r, err, 200); err != nil {
 				return err
 			}

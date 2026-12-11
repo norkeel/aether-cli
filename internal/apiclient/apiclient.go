@@ -3,6 +3,7 @@
 package apiclient
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -85,12 +86,7 @@ type Error struct {
 
 func (e *Error) Error() string {
 	var b strings.Builder
-	switch {
-	case e.Message != "":
-		b.WriteString(e.Message)
-	default:
-		b.WriteString(http.StatusText(e.Status))
-	}
+	b.WriteString(cmp.Or(e.Message, http.StatusText(e.Status)))
 	if e.Code != "" {
 		fmt.Fprintf(&b, " (%d %s)", e.Status, e.Code)
 	} else {
@@ -118,11 +114,8 @@ func IsNotFound(err error) bool {
 }
 
 // Check returns nil when the response status is one of want, and an *Error
-// built from the body otherwise. A transport error is returned as it is.
-func Check(hr *http.Response, body []byte, err error, want ...int) error {
-	if err != nil {
-		return err
-	}
+// built from the body otherwise.
+func Check(hr *http.Response, body []byte, want ...int) error {
 	if hr == nil {
 		return errors.New("no response from the API")
 	}

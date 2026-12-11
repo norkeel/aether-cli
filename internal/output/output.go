@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"text/tabwriter"
 
@@ -15,14 +16,7 @@ import (
 var Formats = []string{"table", "json", "yaml"}
 
 // Valid reports whether f is a known format.
-func Valid(f string) bool {
-	for _, v := range Formats {
-		if v == f {
-			return true
-		}
-	}
-	return false
-}
+func Valid(f string) bool { return slices.Contains(Formats, f) }
 
 // Table is a header plus rows, printed for the table format.
 type Table struct {

@@ -5,10 +5,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 
-	"github.com/norkeel/aether-cli/internal/apiclient"
 	"github.com/norkeel/aether-cli/internal/client"
 	"github.com/norkeel/aether-cli/internal/output"
 )
@@ -40,9 +38,10 @@ func endpointKind(c client.Cluster) string {
 }
 
 func (a *app) printCluster(c client.Cluster) error {
-	if a.flagOutput != "table" {
-		return a.print(c, output.Table{})
-	}
+	return a.printObject(c, func() [][2]string { return clusterFields(c) })
+}
+
+func clusterFields(c client.Cluster) [][2]string {
 	plan := str(c.PlanSlug)
 	if plan == "" {
 		plan = "custom (billed per resource)"
@@ -63,7 +62,7 @@ func (a *app) printCluster(c client.Cluster) error {
 		[2]string{"Plan", plan},
 		[2]string{"Created", c.CreatedAt.Format(time.RFC3339)},
 	)
-	return output.Fields(a.out, pairs)
+	return pairs
 }
 
 func (a *app) clustersListCmd() *cobra.Command {
@@ -78,7 +77,7 @@ func (a *app) clustersListCmd() *cobra.Command {
 				s := client.ClusterStatus(status)
 				st = &s
 			}
-			cs, err := a.listClusters(cmd, st)
+			cs, err := a.listClusters(cmd.Context(), st)
 			if err != nil {
 				return err
 			}
@@ -95,11 +94,11 @@ func (a *app) clustersGetCmd() *cobra.Command {
 		Short: "Show a cluster, by name or id",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, _, c, err := a.resolveCluster(cmd, args[0])
+			t, err := a.resolveCluster(cmd.Context(), args[0])
 			if err != nil {
 				return err
 			}
-			return a.printCluster(c)
+			return a.printCluster(t.cluster)
 		},
 	}
 }
@@ -107,8 +106,8 @@ func (a *app) clustersGetCmd() *cobra.Command {
 func (a *app) clustersCreateCmd() *cobra.Command {
 	var (
 		region, version, plan string
-		public, wait          bool
-		timeout               time.Duration
+		public                bool
+		wait                  waitOpts
 	)
 	cmd := &cobra.Command{
 		Use:   "create <name>",
@@ -129,11 +128,7 @@ See regions with  norkeel regions  and versions with  norkeel versions.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			c, err := a.client()
-			if err != nil {
-				return err
-			}
-			org, err := a.orgID(ctx)
+			c, org, err := a.scope(ctx)
 			if err != nil {
 				return err
 			}
@@ -150,8 +145,8 @@ See regions with  norkeel regions  and versions with  norkeel versions.`,
 			}
 			cl := *r.JSON202
 			fmt.Fprintf(a.errOut, "Cluster %s accepted (id %s).\n", cl.Name, cl.Id)
-			if wait {
-				if cl, err = a.waitCluster(ctx, c, org, cl, timeout); err != nil {
+			if wait.on {
+				if cl, err = a.waitCluster(ctx, target{c, org, cl}, wait.timeout); err != nil {
 					return err
 				}
 			}
@@ -165,15 +160,16 @@ See regions with  norkeel regions  and versions with  norkeel versions.`,
 	f.BoolVar(&public, "public-endpoint", false, "publish the apiserver on a public address (billed; immutable)")
 	_ = cmd.MarkFlagRequired("region")
 	_ = cmd.MarkFlagRequired("version")
-	waitFlags(cmd, &wait, &timeout, "the cluster is running")
+	waitFlags(cmd, &wait, "the cluster is running")
 	return cmd
 }
 
 // waitCluster polls until the cluster leaves provisioning/upgrading. It
 // returns an error when the cluster ends up failed or degraded.
-func (a *app) waitCluster(ctx context.Context, c *client.ClientWithResponses, org uuid.UUID, cl client.Cluster, timeout time.Duration) (client.Cluster, error) {
+func (a *app) waitCluster(ctx context.Context, t target, timeout time.Duration) (client.Cluster, error) {
+	cl := t.cluster
 	err := a.poll(ctx, "cluster "+cl.Name, timeout, func(ctx context.Context) (string, bool, error) {
-		r, err := c.GetClusterWithResponse(ctx, org, cl.Id)
+		r, err := t.c.GetClusterWithResponse(ctx, t.org, cl.Id)
 		if err := check(r, err, 200); err != nil {
 			return "", false, err
 		}
@@ -191,9 +187,8 @@ func (a *app) waitCluster(ctx context.Context, c *client.ClientWithResponses, or
 
 func (a *app) clustersUpgradeCmd() *cobra.Command {
 	var (
-		to      string
-		wait    bool
-		timeout time.Duration
+		to   string
+		wait waitOpts
 	)
 	cmd := &cobra.Command{
 		Use:   "upgrade <cluster> --to <version>",
@@ -204,11 +199,12 @@ after the control plane.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			c, org, cl, err := a.resolveCluster(cmd, args[0])
+			t, err := a.resolveCluster(ctx, args[0])
 			if err != nil {
 				return err
 			}
-			r, err := c.UpgradeClusterWithResponse(ctx, org, cl.Id, client.UpgradeRequest{TargetVersion: to})
+			cl := t.cluster
+			r, err := t.c.UpgradeClusterWithResponse(ctx, t.org, cl.Id, client.UpgradeRequest{TargetVersion: to})
 			if err := check(r, err, 202); err != nil {
 				return err
 			}
@@ -219,8 +215,9 @@ after the control plane.`,
 			if e := str(r.JSON202.WorkersError); e != "" {
 				fmt.Fprintf(a.errOut, "Warning: some node pools were not updated yet: %s\n", e)
 			}
-			if wait {
-				if cl, err = a.waitCluster(ctx, c, org, cl, timeout); err != nil {
+			if wait.on {
+				t.cluster = cl
+				if cl, err = a.waitCluster(ctx, t, wait.timeout); err != nil {
 					return err
 				}
 			}
@@ -229,14 +226,14 @@ after the control plane.`,
 	}
 	cmd.Flags().StringVar(&to, "to", "", "target version, e.g. 1.34 (see `norkeel versions`)")
 	_ = cmd.MarkFlagRequired("to")
-	waitFlags(cmd, &wait, &timeout, "the cluster is running again")
+	waitFlags(cmd, &wait, "the cluster is running again")
 	return cmd
 }
 
 func (a *app) clustersDeleteCmd() *cobra.Command {
 	var (
-		yes, wait bool
-		timeout   time.Duration
+		yes  bool
+		wait waitOpts
 	)
 	cmd := &cobra.Command{
 		Use:   "delete <cluster>",
@@ -247,35 +244,32 @@ script pass --yes.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			c, org, cl, err := a.resolveCluster(cmd, args[0])
+			t, err := a.resolveCluster(ctx, args[0])
 			if err != nil {
 				return err
 			}
+			cl := t.cluster
 			if err := a.confirm(yes, "cluster", cl.Name); err != nil {
 				return err
 			}
-			r, err := c.DeleteClusterWithResponse(ctx, org, cl.Id)
+			r, err := t.c.DeleteClusterWithResponse(ctx, t.org, cl.Id)
 			if err := check(r, err, 200, 202); err != nil {
 				return err
 			}
 			fmt.Fprintf(a.out, "Cluster %s is being deleted.\n", cl.Name)
-			if !wait {
+			if !wait.on {
 				return nil
 			}
-			err = a.poll(ctx, "cluster "+cl.Name, timeout, func(ctx context.Context) (string, bool, error) {
-				r, err := c.GetClusterWithResponse(ctx, org, cl.Id)
+			return a.waitGone(ctx, "cluster "+cl.Name, wait.timeout, func(ctx context.Context) (string, error) {
+				r, err := t.c.GetClusterWithResponse(ctx, t.org, cl.Id)
 				if err := check(r, err, 200); err != nil {
-					if apiclient.IsNotFound(err) {
-						return "deleted", true, nil
-					}
-					return "", false, err
+					return "", err
 				}
-				return string(r.JSON200.Status), false, nil
+				return string(r.JSON200.Status), nil
 			})
-			return err
 		},
 	}
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "do not ask for confirmation")
-	waitFlags(cmd, &wait, &timeout, "the cluster is gone")
+	waitFlags(cmd, &wait, "the cluster is gone")
 	return cmd
 }
