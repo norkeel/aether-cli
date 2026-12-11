@@ -31,8 +31,9 @@ type app struct {
 	getenv  func(string) string
 	// isTerminal reports whether stdin is an interactive terminal.
 	isTerminal func() bool
-	// readSecret reads a line from the terminal without echoing it.
-	readSecret func() (string, error)
+	// readSecret reads a line from the terminal without echoing it, giving
+	// up when the context is cancelled.
+	readSecret func(context.Context) (string, error)
 	// pollInterval is how often --wait asks the API for news.
 	pollInterval time.Duration
 
@@ -204,9 +205,10 @@ func (a *app) listOrgs(ctx context.Context) ([]client.Organization, error) {
 // pageSize is the largest page the API serves, to keep round trips down.
 var pageSize client.Limit = 100
 
-// paginate collects every page of a list endpoint.
+// paginate collects every page of a list endpoint. An empty result is an empty
+// slice, not nil, so -o json prints [] rather than null.
 func paginate[T any](fetch func(*client.Cursor) ([]T, *string, error)) ([]T, error) {
-	var all []T
+	all := []T{}
 	var cursor *client.Cursor
 	for {
 		items, next, err := fetch(cursor)
@@ -238,7 +240,16 @@ func check(r any, err error, want ...int) error {
 	}
 	hr, _ := v.FieldByName("HTTPResponse").Interface().(*http.Response)
 	b, _ := v.FieldByName("Body").Interface().([]byte)
-	return apiclient.Check(hr, b, want...)
+	if err := apiclient.Check(hr, b, want...); err != nil {
+		return err
+	}
+	// The generated parser fills JSON<status> only when the body is JSON. A
+	// wanted status with any other body (an HTML page from a proxy, or a web
+	// app at the endpoint) would leave it nil for the caller to dereference.
+	if f := v.FieldByName(fmt.Sprintf("JSON%d", hr.StatusCode)); f.IsValid() && f.Kind() == reflect.Pointer && f.IsNil() {
+		return fmt.Errorf("the API answered HTTP %d without a JSON body (Content-Type %q); check that the endpoint is the Norkeel API", hr.StatusCode, hr.Header.Get("Content-Type"))
+	}
+	return nil
 }
 
 func nextCursor(s *string) (*client.Cursor, error) {

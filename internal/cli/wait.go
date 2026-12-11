@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -23,10 +22,22 @@ type waitOpts struct {
 	timeout time.Duration
 }
 
-// waitFlags adds --wait and --timeout to cmd.
+// waitFlags adds --wait and --timeout to cmd. A --timeout that is not
+// positive is refused before the command sends anything: the wait would give
+// up at once, after the change had already been requested.
 func waitFlags(cmd *cobra.Command, w *waitOpts, what string) {
 	cmd.Flags().BoolVar(&w.on, "wait", false, "wait until "+what)
 	cmd.Flags().DurationVar(&w.timeout, "timeout", defaultWaitTimeout, "how long --wait waits")
+	prev := cmd.PreRunE
+	cmd.PreRunE = func(c *cobra.Command, args []string) error {
+		if w.on && w.timeout <= 0 {
+			return fmt.Errorf("--timeout must be positive, got %s", w.timeout)
+		}
+		if prev != nil {
+			return prev(c, args)
+		}
+		return nil
+	}
 }
 
 // poll calls step every pollInterval until it reports done, returns an
@@ -65,12 +76,17 @@ func (a *app) poll(parent context.Context, what string, timeout time.Duration, s
 	}
 }
 
-// waitGone polls get until the API answers 404.
-func (a *app) waitGone(ctx context.Context, what string, timeout time.Duration, get func(context.Context) (status string, err error)) error {
+// waitGone polls get until the API answers 404. A teardown that reads
+// "failed" will not reach 404, so it ends the wait with its message instead
+// of polling until the timeout.
+func (a *app) waitGone(ctx context.Context, what string, timeout time.Duration, get func(context.Context) (status, message string, err error)) error {
 	return a.poll(ctx, what, timeout, func(ctx context.Context) (string, bool, error) {
-		status, err := get(ctx)
-		if apiclient.IsNotFound(err) {
+		status, message, err := get(ctx)
+		switch {
+		case apiclient.IsNotFound(err):
 			return "deleted", true, nil
+		case err == nil && status == "failed":
+			return "", false, fmt.Errorf("%s is failed: %s", what, message)
 		}
 		return status, false, err
 	})
@@ -78,7 +94,7 @@ func (a *app) waitGone(ctx context.Context, what string, timeout time.Duration, 
 
 // confirm asks the user to type name before a delete. --yes skips it; without
 // a terminal there is nobody to ask, so the command refuses.
-func (a *app) confirm(yes bool, kind, name string) error {
+func (a *app) confirm(ctx context.Context, yes bool, kind, name string) error {
 	if yes {
 		return nil
 	}
@@ -86,7 +102,11 @@ func (a *app) confirm(yes bool, kind, name string) error {
 		return fmt.Errorf("refusing to delete %s %q without --yes (standard input is not a terminal)", kind, name)
 	}
 	fmt.Fprintf(a.errOut, "This deletes %s %q and everything on it. Type its name to confirm: ", kind, name)
-	line, _ := bufio.NewReader(a.in).ReadString('\n')
+	line, _ := a.readLine(ctx)
+	if ctx.Err() != nil {
+		fmt.Fprintln(a.errOut)
+		return fmt.Errorf("interrupted; nothing was deleted: %w", ctx.Err())
+	}
 	if strings.TrimSpace(line) != name {
 		return errors.New("the name did not match; nothing was deleted")
 	}

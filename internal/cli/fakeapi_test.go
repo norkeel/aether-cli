@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -241,7 +242,9 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, client.K8sVersionList{Items: f.versions})
 		return
 	}
-	if r.Header.Get("Authorization") != "Bearer "+testToken {
+	// Regions are public: served without a token, but a wrong one is refused.
+	auth := r.Header.Get("Authorization")
+	if auth != "Bearer "+testToken && (r.URL.Path != "/api/v1/regions" || auth != "") {
 		apiError(w, 401, "unauthorized", "invalid token")
 		return
 	}
@@ -461,7 +464,7 @@ type harness struct {
 	stdin    string
 	terminal bool
 	// readSecret is the no-echo terminal prompt.
-	readSecret func() (string, error)
+	readSecret func(context.Context) (string, error)
 }
 
 func newHarness(t *testing.T) *harness {
@@ -469,7 +472,7 @@ func newHarness(t *testing.T) *harness {
 	return &harness{t: t, api: api, env: map[string]string{
 		"NORKEEL_CONFIG":   filepath.Join(t.TempDir(), "norkeel", "config.json"),
 		"NORKEEL_ENDPOINT": api.srv.URL,
-	}, readSecret: func() (string, error) { return testToken, nil }}
+	}, readSecret: func(context.Context) (string, error) { return testToken, nil }}
 }
 
 // run executes the CLI and returns stdout, stderr and the exit code.

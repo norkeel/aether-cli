@@ -102,8 +102,9 @@ func TestRegions(t *testing.T) {
 	if code != 0 || !strings.Contains(squash(out), "hel1 Helsinki FI yes\nfsn1 Falkenstein DE no") {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
 	}
-	if _, errOut, code := newHarness(t).run("regions"); code == 0 || !strings.Contains(errOut, "not signed in") {
-		t.Fatalf("no token: exit %d, stderr %q", code, errOut)
+	// Regions are public: no token is needed.
+	if out, errOut, code := newHarness(t).run("regions"); code != 0 || !strings.Contains(out, "Helsinki") {
+		t.Fatalf("no token: exit %d, stdout %q, stderr %q", code, out, errOut)
 	}
 }
 

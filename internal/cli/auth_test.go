@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -35,7 +36,7 @@ func TestAuthLoginPromptsOnTerminal(t *testing.T) {
 		t.Errorf("token not saved from the prompt")
 	}
 
-	h.readSecret = func() (string, error) { return "", errors.New("tty gone") }
+	h.readSecret = func(context.Context) (string, error) { return "", errors.New("tty gone") }
 	if _, errOut, code := h.run("auth", "login"); code == 0 || !strings.Contains(errOut, "tty gone") {
 		t.Fatalf("prompt error: exit %d, stderr %q", code, errOut)
 	}

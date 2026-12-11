@@ -74,7 +74,8 @@ func (a *app) regionsCmd() *cobra.Command {
 		Short: "List regions",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			c, err := a.client()
+			// Public endpoint: no token needed.
+			c, err := a.apiClient()
 			if err != nil {
 				return err
 			}

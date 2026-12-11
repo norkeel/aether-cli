@@ -173,3 +173,48 @@ func TestKubeconfigOverwritesExistingFilePrivately(t *testing.T) {
 	}
 	requirePrivate(t, path)
 }
+
+func TestKubeconfigOversizeRefused(t *testing.T) {
+	h := newHarness(t).signedIn()
+	h.api.addCluster("priv", false)
+	h.api.kubeconfigBody = new(strings.Repeat("x", 1<<20+1))
+	path := filepath.Join(t.TempDir(), "kc.yaml")
+	if _, errOut, code := h.run("kubeconfig", "priv", "-f", path); code == 0 || !strings.Contains(errOut, "larger than 1048576 bytes") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Error("a truncated kubeconfig was saved")
+	}
+	// Exactly at the cap is accepted.
+	h.api.kubeconfigBody = new(strings.Repeat("x", 1<<20))
+	if _, errOut, code := h.run("kubeconfig", "priv", "-f", path); code != 0 {
+		t.Fatalf("at the cap: exit %d: %s", code, errOut)
+	}
+}
+
+func TestReadInterruptiblyGivesUpOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// A read that has already finished still loses to the cancellation.
+	if _, err := readInterruptibly(ctx, func() (string, error) { return "late", nil }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("finished read: %v", err)
+	}
+	// A read that never finishes does not hold the caller.
+	block := make(chan struct{})
+	defer close(block)
+	if _, err := readInterruptibly(ctx, func() (string, error) { <-block; return "", nil }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("blocked read: %v", err)
+	}
+	if s, err := readInterruptibly(context.Background(), func() (string, error) { return "ok", nil }); s != "ok" || err != nil {
+		t.Fatalf("plain read: %q, %v", s, err)
+	}
+}
+
+func TestReadTokenGivesUpOnCancel(t *testing.T) {
+	a := &app{in: strings.NewReader(testToken + "\n"), errOut: &bytes.Buffer{}, isTerminal: func() bool { return false }}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := a.readToken(ctx, true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+}

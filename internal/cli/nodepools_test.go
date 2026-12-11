@@ -254,3 +254,21 @@ func mustPool(t *testing.T, h *harness, clusterID uuid.UUID, name string) client
 	}
 	return p
 }
+
+func TestDeleteWaitStopsOnFailedTeardown(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.addPool(c, "default", 1, 1, 1)
+	h.api.onPoolGet = func(p *client.NodePool) {
+		p.Status, p.StatusMessage = client.NodePoolStatusFailed, new("drain stuck")
+	}
+	if _, errOut, code := h.run("nodepools", "delete", "default", "-c", "web", "-y", "--wait"); code == 0 || !strings.Contains(errOut, "node pool default is failed: drain stuck") {
+		t.Fatalf("pool: exit %d, stderr %q", code, errOut)
+	}
+	h.api.onClusterGet = func(c *client.Cluster) {
+		c.Status, c.StatusMessage = client.ClusterStatusFailed, new("volumes still attached")
+	}
+	if _, errOut, code := h.run("clusters", "delete", "web", "-y", "--wait"); code == 0 || !strings.Contains(errOut, "cluster web is failed: volumes still attached") {
+		t.Fatalf("cluster: exit %d, stderr %q", code, errOut)
+	}
+}
