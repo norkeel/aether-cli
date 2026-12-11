@@ -273,3 +273,26 @@ func TestDeleteWaitStopsOnFailedTeardown(t *testing.T) {
 		t.Fatalf("cluster: exit %d, stderr %q", code, errOut)
 	}
 }
+
+// A pool suspended for an unpaid invoice while create --wait runs ends the
+// wait at once with the reason, and scale --wait refuses before any update.
+func TestNodePoolsWaitStopsOnSuspension(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	suspended := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	h.api.onPoolGet = func(p *client.NodePool) { p.SuspendedAt = &suspended }
+	_, errOut, code := h.run(append([]string{"nodepools", "create", "gpu", "-c", "web", "--nodes", "2", "--wait"}, poolSizeFlags...)...)
+	if code == 0 || !strings.Contains(errOut, "node pool gpu is suspended for an unpaid invoice since 2026-12-01T09:00:00Z") {
+		t.Fatalf("create --wait: exit %d, stderr %q", code, errOut)
+	}
+	if strings.Contains(errOut, "gave up waiting") {
+		t.Errorf("the wait ran into its timeout: %q", errOut)
+	}
+
+	if _, errOut, code := h.run("nodepools", "scale", "gpu", "-c", "web", "--nodes", "3", "--wait"); code == 0 || !strings.Contains(errOut, "paid in the Bridge") {
+		t.Fatalf("scale --wait: exit %d, stderr %q", code, errOut)
+	}
+	if b := h.api.body("PUT", "/clusters/"+c.Id.String()+"/nodepools/"+mustPool(t, h, c.Id, "gpu").Id.String()); b != nil {
+		t.Errorf("scale sent an update for a suspended pool: %s", b)
+	}
+}

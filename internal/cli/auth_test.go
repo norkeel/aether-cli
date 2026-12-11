@@ -159,7 +159,7 @@ func TestAuthStatusFromSettingsFile(t *testing.T) {
 		t.Fatalf("login: exit %d: %s", code, errOut)
 	}
 	out, errOut, code := h.run("auth", "status")
-	if code != 0 || !strings.Contains(out, "nk_test_0123… from the settings file") || strings.Contains(out, testToken) {
+	if code != 0 || !strings.Contains(out, "norkeel_01234567… from the settings file") || strings.Contains(out, testToken) {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
 	}
 }
@@ -176,18 +176,5 @@ func TestAuthStatusErrors(t *testing.T) {
 	h.env["NORKEEL_ORGANIZATION_ID"] = uuid.NewString()
 	if _, errOut, code := h.run("auth", "status"); code == 0 || !strings.Contains(errOut, "no such organization") {
 		t.Fatalf("unknown org: exit %d, stderr %q", code, errOut)
-	}
-}
-
-func TestMaskToken(t *testing.T) {
-	for in, want := range map[string]string{
-		"":                  "****",
-		"short":             "****",
-		"exactly12chr":      "****",
-		"nk_live_abcdefghi": "nk_live_abcd…",
-	} {
-		if got := maskToken(in); got != want {
-			t.Errorf("maskToken(%q) = %q, want %q", in, got, want)
-		}
 	}
 }
