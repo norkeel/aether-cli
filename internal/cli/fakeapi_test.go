@@ -238,7 +238,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func apiError(w http.ResponseWriter, status int, code, msg string, details ...client.ValidationError) {
 	w.Header().Set("X-Request-ID", "req-123")
 	e := map[string]any{"code": code, "message": msg}
-	if details != nil {
+	if len(details) > 0 {
 		e["details"] = details
 	}
 	writeJSON(w, status, map[string]any{"error": e})

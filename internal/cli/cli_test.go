@@ -447,6 +447,14 @@ func TestNetworkSetSameEntriesIsNoChange(t *testing.T) {
 	if _, errOut, code := h.run("network", "set", "web", "2000::/3", "10.0.0.0/8", "128.1.2.3/1"); code != 0 || errOut != "No change.\n" {
 		t.Errorf("reordered broad set: exit %d, stderr %q", code, errOut)
 	}
+	// A set that writes, adding only a narrow network, still warns about
+	// none of the broad ones it keeps.
+	if _, errOut, code := h.run("network", "set", "web", "2000::/3", "10.0.0.0/8", "128.0.0.0/1", "192.0.2.0/24"); code != 0 || errOut != "" {
+		t.Errorf("set adding a narrow network: exit %d, stderr %q", code, errOut)
+	}
+	if got := h.api.network(c.Id).AuthorizedCidrs; len(got) != 4 {
+		t.Errorf("after set: %v", got)
+	}
 
 	// A stored list holding one network twice is not the list set sends:
 	// set writes it once.
@@ -724,7 +732,7 @@ func TestBroadWarningOnlyForAcceptedAdditions(t *testing.T) {
 // Any network inside 0.0.0.0/8 matches no client and is refused as input.
 func TestThisNetworkInputIsRefused(t *testing.T) {
 	for _, in := range []string{"0.1.2.3", "0.255.255.255", "0.0.0.0/8", "0.0.0.0/9", "0.1.0.0/16", "::ffff:0.1.2.3", "::ffff:0.255.0.0/112"} {
-		if _, err := parseCIDR(in); err == nil || !strings.Contains(err.Error(), "0.0.0.0/8") {
+		if _, err := parseCIDR(in); err == nil || !strings.Contains(err.Error(), "lies in 0.0.0.0/8") {
 			t.Errorf("parseCIDR(%q) err = %v", in, err)
 		}
 	}
