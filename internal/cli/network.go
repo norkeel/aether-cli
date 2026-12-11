@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -130,11 +131,36 @@ var (
 )
 
 // noClient holds, for each whole family, the networks no client connects
-// from and that allow and set never write: 0.0.0.0/8, and the IPv4-mapped
-// ::ffff:0:0/96, as the API unmaps client addresses before matching them.
+// from and that allow and set never write: 0.0.0.0/8; the IPv4-mapped
+// ::ffff:0:0/96, as the API unmaps client addresses before matching them; and
+// the IPv4-compatible ::/96 (its ::1 alone is accepted, and admits no remote
+// client).
 var noClient = map[netip.Prefix][]netip.Prefix{
 	allIPv4: {thisNetwork},
-	allIPv6: {netip.MustParsePrefix("::ffff:0:0/96")},
+	allIPv6: {ipv4Mapped, ipv4Compatible},
+}
+
+// repairStored returns the stored list with each entry the API's own
+// validation (net.ParseCIDR) rejects but that still reads as a network, such
+// as a bare "192.0.2.1" or a padded " 10.0.0.0/8 ", in its masked form, once
+// each. Writing such an entry back unchanged is refused with 422, so every
+// write carries the repaired form. repaired pairs each rewritten entry with
+// its new form.
+func repairStored(stored []string) (out []string, repaired [][2]string) {
+	out = make([]string, 0, len(stored))
+	for _, s := range stored {
+		if _, _, err := net.ParseCIDR(s); err != nil {
+			if _, err := parsePrefix(s); err == nil {
+				k := canonicalCIDR(s)
+				repaired = append(repaired, [2]string{s, k})
+				s = k
+			}
+		}
+		if !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out, repaired
 }
 
 // prefixes parses the entries of list that parse, masked.
@@ -288,6 +314,9 @@ func refusal(msg string, example netip.Prefix, shown fmt.Stringer) error {
 // it.
 var thisNetwork = netip.MustParsePrefix("0.0.0.0/8")
 
+// ipv4Mapped is ::ffff:0:0/96, where the IPv4-mapped addresses live.
+var ipv4Mapped = netip.MustParsePrefix("::ffff:0:0/96")
+
 // ipv4Compatible is ::/96, where the deprecated IPv4-compatible addresses
 // (::a.b.c.d) live.
 var ipv4Compatible = netip.MustParsePrefix("::/96")
@@ -359,7 +388,8 @@ func (a *app) updateNetwork(cmd *cobra.Command, ref string, allowAny bool, edit 
 		return err
 	}
 	cur := r.JSON200
-	next, err := edit(slices.Clone(cur.AuthorizedCidrs))
+	work, repaired := repairStored(cur.AuthorizedCidrs)
+	next, err := edit(work)
 	if err != nil {
 		return err
 	}
@@ -368,7 +398,9 @@ func (a *app) updateNetwork(cmd *cobra.Command, ref string, allowAny bool, edit 
 	if why != "" && !allowAny {
 		return fmt.Errorf("this change to cluster %s %s; pass --allow-any if that is what you want", cl.Name, why)
 	}
-	if sameCIDRSet(next, cur.AuthorizedCidrs) {
+	// A list holding an entry to repair is written even when it means the
+	// same networks: the repair is the change.
+	if len(repaired) == 0 && sameCIDRSet(next, cur.AuthorizedCidrs) {
 		fmt.Fprintln(a.errOut, "No change.")
 		return a.printNetwork(*cur)
 	}
@@ -386,6 +418,11 @@ func (a *app) updateNetwork(cmd *cobra.Command, ref string, allowAny bool, edit 
 		})
 	}
 	a.warnBroad(add)
+	for _, r := range repaired {
+		if slices.Contains(next, r[1]) {
+			fmt.Fprintf(a.errOut, "Note: rewriting the stored entry %q as %s, the form the API accepts.\n", r[0], r[1])
+		}
+	}
 	u, err := c.UpsertClusterNetworkWithResponse(ctx, org, cl.Id, client.UpsertClusterNetworkRequest{
 		AuthorizedCidrs:    next,
 		ApiServerRateLimit: cur.ApiServerRateLimit,
