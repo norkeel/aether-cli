@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -30,12 +29,7 @@ func TestAuthLoginSavesTokenAndOnlyOrg(t *testing.T) {
 	if f.Token != testToken || f.OrganizationID != h.api.org.Id.String() {
 		t.Errorf("saved %+v", f)
 	}
-	if runtime.GOOS != "windows" {
-		st, _ := os.Stat(path)
-		if st.Mode().Perm() != 0o600 {
-			t.Errorf("settings file mode %04o, want 0600", st.Mode().Perm())
-		}
-	}
+	requirePrivate(t, path)
 	// The saved token now works without the environment variable.
 	if _, errOut, code := h.run("clusters", "list"); code != 0 {
 		t.Fatalf("clusters list after login: exit %d: %s", code, errOut)
@@ -114,7 +108,7 @@ func TestClustersCreateWait(t *testing.T) {
 		t.Errorf("stdout %q, stderr %q", out, errOut)
 	}
 	var req client.CreateClusterRequest
-	_ = json.Unmarshal(h.api.bodies["POST /api/v1/organizations/"+h.api.org.Id.String()+"/clusters"], &req)
+	_ = json.Unmarshal(h.api.body("POST", "/clusters"), &req)
 	if req.PublicEndpoint != nil || req.Plan != nil {
 		t.Errorf("create sent public_endpoint/plan unasked: %+v", req)
 	}
@@ -125,7 +119,7 @@ func TestClustersDeleteNeedsConfirmation(t *testing.T) {
 	c := h.api.addCluster("web", false)
 
 	_, errOut, code := h.run("clusters", "delete", "web")
-	if code == 0 || !strings.Contains(errOut, "--yes") || h.api.clusters[c.Id].Status != client.ClusterStatusRunning {
+	if got, _ := h.api.cluster(c.Id); code == 0 || !strings.Contains(errOut, "--yes") || got.Status != client.ClusterStatusRunning {
 		t.Fatalf("delete without --yes and without a terminal: exit %d, stderr %q", code, errOut)
 	}
 
@@ -138,7 +132,7 @@ func TestClustersDeleteNeedsConfirmation(t *testing.T) {
 	if _, errOut, code := h.run("clusters", "delete", "web", "--wait"); code != 0 || !strings.Contains(errOut, "deleted") {
 		t.Fatalf("typed name: exit %d, stderr %q", code, errOut)
 	}
-	if _, ok := h.api.clusters[c.Id]; ok {
+	if _, ok := h.api.cluster(c.Id); ok {
 		t.Errorf("cluster still present")
 	}
 }
@@ -150,7 +144,7 @@ func TestNetworkAllowRemoveKeepsRateLimit(t *testing.T) {
 	if _, errOut, code := h.run("network", "allow", "web", "203.0.113.7", "10.0.0.1/8"); code != 0 {
 		t.Fatalf("allow: exit %d: %s", code, errOut)
 	}
-	n := h.api.networks[c.Id]
+	n := h.api.network(c.Id)
 	if got := strings.Join(n.AuthorizedCidrs, ","); got != "203.0.113.7/32,10.0.0.0/8" {
 		t.Errorf("cidrs = %s", got)
 	}
@@ -165,7 +159,7 @@ func TestNetworkAllowRemoveKeepsRateLimit(t *testing.T) {
 	if _, errOut, code := h.run("network", "remove", "web", "203.0.113.7/32"); code == 0 || !strings.Contains(errOut, "--allow-any") {
 		t.Fatalf("remove last: exit %d, stderr %q", code, errOut)
 	}
-	if len(h.api.networks[c.Id].AuthorizedCidrs) != 1 {
+	if len(h.api.network(c.Id).AuthorizedCidrs) != 1 {
 		t.Errorf("last entry was removed without --allow-any")
 	}
 	if _, errOut, code := h.run("network", "allow", "web", "not-an-ip"); code == 0 || !strings.Contains(errOut, "neither a CIDR") {
@@ -196,12 +190,7 @@ func TestKubeconfigPrivateGoesThroughAPI(t *testing.T) {
 	if !strings.Contains(string(b), "# proxy") {
 		t.Errorf("file = %q", b)
 	}
-	if runtime.GOOS != "windows" {
-		st, _ := os.Stat(path)
-		if st.Mode().Perm() != 0o600 {
-			t.Errorf("kubeconfig mode %04o, want 0600", st.Mode().Perm())
-		}
-	}
+	requirePrivate(t, path)
 }
 
 func TestNodePoolScaleFixedPoolMovesRange(t *testing.T) {
@@ -284,7 +273,7 @@ func TestSavedTokenStaysWithItsEndpoint(t *testing.T) {
 	if code == 0 || !strings.Contains(errOut, "the saved token is for "+h.api.srv.URL) {
 		t.Fatalf("other endpoint: exit %d, stderr %q", code, errOut)
 	}
-	if other.requests != 0 {
+	if other.requestCount() != 0 {
 		t.Errorf("requests reached the other endpoint")
 	}
 }
@@ -295,7 +284,8 @@ func TestVersionReached(t *testing.T) {
 		want             bool
 	}{
 		{"v1.34.2", "1.34", true}, {"1.34.2", "1.34.2", true}, {"v1.33.9", "1.34", false},
-		{"v1.340.0", "1.34", false}, {"", "1.34", false},
+		{"v1.340.0", "1.34", false}, {"", "1.34", false}, {"1.34", "1.34", true},
+		{"v1.34.0", "1.34.0", true}, {"v1.34.1", "1.34.2", false}, {"v", "1.34", false},
 	} {
 		if got := versionReached(c.observed, c.target); got != c.want {
 			t.Errorf("versionReached(%q, %q) = %v", c.observed, c.target, got)

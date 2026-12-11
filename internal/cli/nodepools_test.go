@@ -1,0 +1,256 @@
+package cli
+
+import (
+	"encoding/json"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/norkeel/aether-cli/internal/client"
+)
+
+func TestNodePoolsListTable(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.addPool(c, "default", 2, 2, 2)
+	burst := h.api.addPool(c, "burst", 1, 3, 5)
+	burst.CurrentNodes, burst.SuspendedAt = 0, new(time.Unix(0, 0))
+
+	out, errOut, code := h.run("nodepools", "list", "-c", "web")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	// Columns after the id: NAME SIZE NODES MIN MAX STATUS.
+	want := []string{
+		"default 2 vCPU, 4 GB, 40 GB disk 2/2 2 2 ready",
+		"burst 2 vCPU, 4 GB, 40 GB disk 0/3 1 5 ready (suspended: unpaid invoice)",
+	}
+	if rows := tableRows(out); !slices.Equal(rows, want) {
+		t.Errorf("rows = %q, want %q", rows, want)
+	}
+}
+
+func TestNodePoolsGet(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	p := h.api.addPool(c, "gpu", 1, 1, 3)
+	p.StatusMessage = new("1 node draining")
+	p.NodeLabels = &map[string]string{"tier": "web", "accel": "a100"}
+	p.NodeTaints = &[]client.NodeTaint{{Key: "dedicated", Value: new("gpu"), Effect: "NoSchedule"}, {Key: "spot", Effect: "NoExecute"}}
+
+	for _, ref := range []string{"gpu", p.Id.String()} {
+		out, errOut, code := h.run("nodepools", "get", ref, "--cluster", "web")
+		if code != 0 {
+			t.Fatalf("%s: exit %d: %s", ref, code, errOut)
+		}
+		for _, want := range []string{"Name: gpu", "Nodes: 1 running, 1 desired (min 1, max 3)",
+			"Status message: 1 node draining", "Labels: accel=a100, tier=web",
+			"Taints: dedicated=gpu:NoSchedule, spot:NoExecute"} {
+			if !strings.Contains(squash(out), want) {
+				t.Errorf("%s: stdout missing %q:\n%s", ref, want, out)
+			}
+		}
+	}
+	if _, errOut, code := h.run("nodepools", "get", "cpu", "-c", "web"); code == 0 ||
+		!strings.Contains(errOut, `cluster web has no node pool "cpu"; see `+"`norkeel nodepools list -c web`") {
+		t.Fatalf("unknown pool: exit %d, stderr %q", code, errOut)
+	}
+}
+
+func TestNodePoolsCreateWait(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	out, errOut, code := h.run("nodepools", "create", "gpu", "-c", "web", "--vcpus", "8", "--memory", "32", "--disk", "100",
+		"--nodes", "2", "--min-nodes", "1", "--max-nodes", "4",
+		"--label", "tier=gpu", "--label", "empty=", "--taint", "dedicated=gpu:NoSchedule", "--wait")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	for _, want := range []string{"Node pool gpu accepted on cluster web.", "node pool gpu: provisioning, 1/2 nodes", "node pool gpu: ready, 2/2 nodes"} {
+		if !strings.Contains(errOut, want) {
+			t.Errorf("stderr missing %q: %q", want, errOut)
+		}
+	}
+	if !strings.Contains(squash(out), "Status: ready") {
+		t.Errorf("stdout = %q", out)
+	}
+	var req client.CreateNodePoolRequest
+	if err := json.Unmarshal(h.api.body("POST", "/clusters/"+c.Id.String()+"/nodepools"), &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.Name != "gpu" || req.Vcpus != 8 || req.MemoryGb != 32 || req.DiskGb != 100 ||
+		*req.DesiredNodes != 2 || *req.MinNodes != 1 || *req.MaxNodes != 4 {
+		t.Errorf("request = %+v", req)
+	}
+	if req.NodeLabels == nil || !maps.Equal(*req.NodeLabels, map[string]string{"tier": "gpu", "empty": ""}) {
+		t.Errorf("labels = %v", req.NodeLabels)
+	}
+	if req.NodeTaints == nil || len(*req.NodeTaints) != 1 || formatTaint((*req.NodeTaints)[0]) != "dedicated=gpu:NoSchedule" {
+		t.Errorf("taints = %v", req.NodeTaints)
+	}
+}
+
+func TestNodePoolsCreateSendsOnlyGivenCounts(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	if _, errOut, code := h.run(append([]string{"nodepools", "create", "small", "-c", "web"}, poolSizeFlags...)...); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	var req map[string]any
+	if err := json.Unmarshal(h.api.body("POST", "/clusters/"+c.Id.String()+"/nodepools"), &req); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"desired_nodes", "min_nodes", "max_nodes", "node_labels", "node_taints"} {
+		if _, ok := req[k]; ok {
+			t.Errorf("request sent %s unasked: %v", k, req)
+		}
+	}
+}
+
+func TestNodePoolsCreateRejectsBadInput(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	base := append([]string{"nodepools", "create", "p", "-c", "web"}, poolSizeFlags...)
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--label", "novalue"}, `--label "novalue": want key=value`},
+		{[]string{"--label", "=v"}, `--label "=v": want key=value`},
+		{[]string{"--taint", "k=v"}, "want key[=value]:Effect"},
+		{[]string{"--taint", "k=v:NoSchedule", "--taint", "k:Never"}, "the effect must be"},
+	} {
+		_, errOut, code := h.run(append(base, tc.args...)...)
+		if code == 0 || !strings.Contains(errOut, tc.want) {
+			t.Errorf("%v: exit %d, stderr %q, want %q", tc.args, code, errOut, tc.want)
+		}
+	}
+	if b := h.api.body("POST", "/clusters/"+c.Id.String()+"/nodepools"); b != nil {
+		t.Errorf("a pool was created from bad input: %s", b)
+	}
+	if _, errOut, code := h.run("nodepools", "create", "p", "-c", "web", "--vcpus", "2"); code == 0 || !strings.Contains(errOut, "required flag(s)") {
+		t.Fatalf("missing size: exit %d, stderr %q", code, errOut)
+	}
+}
+
+func TestNodePoolsCreateWaitFailsWhenPoolFails(t *testing.T) {
+	h := newHarness(t).signedIn()
+	h.api.addCluster("web", false)
+	h.api.onPoolGet = func(p *client.NodePool) {
+		p.Status, p.StatusMessage = client.NodePoolStatusFailed, new("quota exceeded")
+	}
+	_, errOut, code := h.run("nodepools", "create", "gpu", "-c", "web", "--vcpus", "8", "--memory", "32", "--disk", "100", "--wait")
+	if code == 0 || !strings.Contains(errOut, "node pool gpu is failed: quota exceeded") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+}
+
+func TestNodePoolsScaleRangeAndWait(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.addPool(c, "burst", 1, 2, 5)
+
+	// Moving the range alone leaves the count to the autoscaler.
+	if _, errOut, code := h.run("nodepools", "scale", "burst", "-c", "web", "--min-nodes", "2", "--max-nodes", "8"); code != 0 {
+		t.Fatalf("range: exit %d: %s", code, errOut)
+	}
+	var req map[string]any
+	_ = json.Unmarshal(h.api.body("PUT", "/clusters/"+c.Id.String()+"/nodepools/"+mustPool(t, h, c.Id, "burst").Id.String()), &req)
+	if _, ok := req["desired_nodes"]; ok || req["min_nodes"] != 2.0 || req["max_nodes"] != 8.0 {
+		t.Errorf("range request = %v", req)
+	}
+
+	out, errOut, code := h.run("nodepools", "scale", "burst", "-c", "web", "--nodes", "4", "--wait")
+	if code != 0 || !strings.Contains(errOut, "node pool burst: scaling, 3/4 nodes") || !strings.Contains(errOut, "node pool burst: ready, 4/4 nodes") {
+		t.Fatalf("--wait: exit %d, stderr %q", code, errOut)
+	}
+	if !strings.Contains(out, "4 running, 4 desired (min 2, max 8)") {
+		t.Errorf("stdout = %q", out)
+	}
+
+	// The API's validation error comes through.
+	if _, errOut, code := h.run("nodepools", "scale", "burst", "-c", "web", "--nodes", "20"); code == 0 || !strings.Contains(errOut, "min_nodes <= desired_nodes <= max_nodes") {
+		t.Fatalf("out of range: exit %d, stderr %q", code, errOut)
+	}
+}
+
+// A fixed pool given an explicit range is not forced to stay fixed.
+func TestNodePoolsScaleFixedPoolWithRange(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.addPool(c, "default", 2, 2, 2)
+	if _, errOut, code := h.run("nodepools", "scale", "default", "-c", "web", "--nodes", "3", "--max-nodes", "6"); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if p := mustPool(t, h, c.Id, "default"); p.MinNodes != 2 || p.DesiredNodes != 3 || p.MaxNodes != 6 {
+		t.Errorf("pool = %d/%d/%d, want 2/3/6", p.MinNodes, p.DesiredNodes, p.MaxNodes)
+	}
+}
+
+func TestNodePoolsDelete(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.addPool(c, "default", 1, 1, 1)
+
+	if _, errOut, code := h.run("nodepools", "delete", "default", "-c", "web"); code == 0 || !strings.Contains(errOut, `refusing to delete node pool "default" without --yes`) {
+		t.Fatalf("no --yes: exit %d, stderr %q", code, errOut)
+	}
+	if mustPool(t, h, c.Id, "default").Status != client.NodePoolStatusReady {
+		t.Fatal("pool changed without confirmation")
+	}
+
+	h.terminal, h.stdin = true, "default\n"
+	_, errOut, code := h.run("nodepools", "delete", "default", "-c", "web", "--wait")
+	if code != 0 || !strings.Contains(errOut, `This deletes node pool "default"`) ||
+		!strings.Contains(errOut, "Node pool default is being deleted.") || !strings.Contains(errOut, "node pool default: deleting\nnode pool default: deleted") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	if _, ok := h.api.pool(c.Id, "default"); ok {
+		t.Error("pool still present")
+	}
+}
+
+func TestNodePoolsDeleteWithYesDoesNotWait(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.addPool(c, "default", 1, 1, 1)
+	if _, errOut, code := h.run("nodepools", "delete", "default", "-c", "web", "-y"); code != 0 || strings.Contains(errOut, "default: deleted") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	if mustPool(t, h, c.Id, "default").Status != client.NodePoolStatusDeleting {
+		t.Error("pool is not deleting")
+	}
+}
+
+func TestParseLabels(t *testing.T) {
+	m, err := parseLabels([]string{"a=1", "b=x=y", "a=2"})
+	if err != nil || len(m) != 2 || m["a"] != "2" || m["b"] != "x=y" {
+		t.Fatalf("parseLabels = %v, %v", m, err)
+	}
+	if m, err := parseLabels(nil); err != nil || len(m) != 0 {
+		t.Fatalf("parseLabels(nil) = %v, %v", m, err)
+	}
+}
+
+func TestParseTaintsStopsAtFirstError(t *testing.T) {
+	if _, err := parseTaints([]string{"a:NoSchedule", "b:Bad", "c:Worse"}); err == nil || !strings.Contains(err.Error(), `"b:Bad"`) {
+		t.Fatalf("err = %v", err)
+	}
+	ts, err := parseTaints([]string{"a:NoSchedule", "b=1:PreferNoSchedule"})
+	if err != nil || len(ts) != 2 || ts[1].Effect != client.PreferNoSchedule || str(ts[1].Value) != "1" {
+		t.Fatalf("parseTaints = %+v, %v", ts, err)
+	}
+}
+
+func mustPool(t *testing.T, h *harness, clusterID uuid.UUID, name string) client.NodePool {
+	t.Helper()
+	p, ok := h.api.pool(clusterID, name)
+	if !ok {
+		t.Fatalf("no pool %s", name)
+	}
+	return p
+}
