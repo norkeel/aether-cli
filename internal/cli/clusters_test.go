@@ -83,7 +83,7 @@ func TestClustersCreateSendsPlanAndPublicEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	if req.Name != "api" || req.Region != "hel1" || req.K8sVersion != "1.34" ||
-		str(req.Plan) != "starter" || req.PublicEndpoint == nil || !*req.PublicEndpoint {
+		deref(req.Plan) != "starter" || req.PublicEndpoint == nil || !*req.PublicEndpoint {
 		t.Errorf("request = %+v", req)
 	}
 

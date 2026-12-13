@@ -300,7 +300,7 @@ func TestParseTaintsStopsAtFirstError(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	ts, err := parseTaints([]string{"a:NoSchedule", "b=1:PreferNoSchedule"})
-	if err != nil || len(ts) != 2 || ts[1].Effect != client.PreferNoSchedule || str(ts[1].Value) != "1" {
+	if err != nil || len(ts) != 2 || ts[1].Effect != client.PreferNoSchedule || deref(ts[1].Value) != "1" {
 		t.Fatalf("parseTaints = %+v, %v", ts, err)
 	}
 }
@@ -386,7 +386,7 @@ func TestNodePoolsCreateAutoscaling(t *testing.T) {
 	h := newHarness(t).signedIn()
 	h.api.addCluster("web", false)
 	if _, errOut, code := h.run(slices.Concat([]string{"nodepools", "create", "auto", "-c", "web"}, poolSizeFlags,
-		[]string{"--min-nodes", "3", "--max-nodes", "2"})...); code == 0 || !strings.Contains(errOut, "--min-nodes 3 is above --max-nodes 2") {
+		[]string{"--min-nodes", "3", "--max-nodes", "2"})...); code == 0 || !strings.Contains(errOut, "the minimum 3 is above the maximum 2") {
 		t.Fatalf("inverted: exit %d, stderr %q", code, errOut)
 	}
 }

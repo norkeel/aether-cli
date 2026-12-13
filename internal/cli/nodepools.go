@@ -111,7 +111,7 @@ func poolFields(p client.NodePool) [][2]string {
 		{"Nodes", nodes},
 		{"Status", poolStatus(p)},
 	}
-	if m := str(p.StatusMessage); m != "" {
+	if m := deref(p.StatusMessage); m != "" {
 		pairs = append(pairs, [2]string{"Status message", m})
 	}
 	if p.NodeLabels != nil && len(*p.NodeLabels) > 0 {
@@ -250,23 +250,12 @@ later:  --label tier=web  --taint dedicated=gpu:NoSchedule`,
 			f := cmd.Flags()
 			switch {
 			case f.Changed("min-nodes") || f.Changed("max-nodes"):
-				lo, hi := nodes, nodes
-				if f.Changed("min-nodes") {
-					lo = minNodes
+				lo, hi, des, err := nodeRange(f.Changed, nodes, nodes, nodes, minNodes, maxNodes)
+				if err != nil {
+					return err
 				}
-				if f.Changed("max-nodes") {
-					hi = maxNodes
-				}
-				if lo > hi {
-					return fmt.Errorf("--min-nodes %d is above --max-nodes %d (a missing bound defaults to --nodes)", lo, hi)
-				}
-				if !f.Changed("nodes") {
-					nodes = min(max(nodes, lo), hi)
-				}
-				body.MinNodes, body.DesiredNodes, body.MaxNodes = &lo, &nodes, &hi
-				if lo < hi {
-					body.MinVcpus, body.MaxVcpus, body.MinMemoryGb, body.MaxMemoryGb = budgetFor(vcpus, memory, lo, hi)
-				}
+				body.MinNodes, body.DesiredNodes, body.MaxNodes = &lo, &des, &hi
+				body.MinVcpus, body.MaxVcpus, body.MinMemoryGb, body.MaxMemoryGb = budgetFor(vcpus, memory, lo, hi)
 			case f.Changed("nodes"):
 				body.DesiredNodes = &nodes
 			}
@@ -344,11 +333,23 @@ func budgetFor(vcpus, memory, lo, hi int) (minV, maxV, minM, maxM *int) {
 
 func ceilDiv(a, b int) int { return (a + b - 1) / b }
 
-func deref(p *int) int {
-	if p == nil {
-		return 0
+// nodeRange overlays --min-nodes/--max-nodes on the range lo..hi and returns
+// the new range and the desired count, which moves into the range unless
+// --nodes gave it.
+func nodeRange(changed func(string) bool, lo, hi, des, minNodes, maxNodes int) (int, int, int, error) {
+	if changed("min-nodes") {
+		lo = minNodes
 	}
-	return *p
+	if changed("max-nodes") {
+		hi = maxNodes
+	}
+	if lo > hi {
+		return 0, 0, 0, fmt.Errorf("the minimum %d is above the maximum %d", lo, hi)
+	}
+	if !changed("nodes") {
+		des = min(max(des, lo), hi)
+	}
+	return lo, hi, des, nil
 }
 
 // waitPool polls until the pool has settled: running, at its desired count
@@ -376,7 +377,7 @@ func (a *app) waitPool(ctx context.Context, p poolRef, timeout time.Duration) (c
 			}
 			return status, pool.CurrentNodes == pool.DesiredNodes, nil
 		case client.NodePoolStatusDegraded:
-			if m := str(pool.StatusMessage); m != "" {
+			if m := deref(pool.StatusMessage); m != "" {
 				status += ": " + m
 			}
 		case client.NodePoolStatusDeleting:
@@ -420,17 +421,9 @@ the desired count moves into the new range.`,
 					lo, hi = nodes, nodes
 				}
 			}
-			if f.Changed("min-nodes") {
-				lo = minNodes
-			}
-			if f.Changed("max-nodes") {
-				hi = maxNodes
-			}
-			if lo > hi {
-				return fmt.Errorf("the minimum %d is above the maximum %d", lo, hi)
-			}
-			if !f.Changed("nodes") {
-				des = min(max(des, lo), hi)
+			lo, hi, des, err = nodeRange(f.Changed, lo, hi, des, minNodes, maxNodes)
+			if err != nil {
+				return err
 			}
 			// All three counts and the budget, as the Bridge sends them: the
 			// budget decides whether the pool autoscales, the counts keep the
@@ -490,7 +483,7 @@ func (a *app) poolsDeleteCmd(cluster *string) *cobra.Command {
 				if err := check(r, err, 200); err != nil {
 					return "", "", err
 				}
-				return string(r.JSON200.Status), str(r.JSON200.StatusMessage), nil
+				return string(r.JSON200.Status), deref(r.JSON200.StatusMessage), nil
 			})
 		},
 	}

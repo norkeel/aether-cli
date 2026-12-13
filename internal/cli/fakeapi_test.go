@@ -455,7 +455,7 @@ func (f *fakeAPI) serveCluster(w http.ResponseWriter, r *http.Request, c *client
 func (f *fakeAPI) serveMachines(w http.ResponseWriter, c *client.Cluster, p *client.NodePool) {
 	ms := make([]client.Machine, p.CurrentNodes)
 	for n := range ms {
-		ms[n] = client.Machine{Name: fmt.Sprintf("%s-%d", p.Name, n), Status: client.MachineStatusReady, K8sVersion: str(c.ObservedKubernetesVersion)}
+		ms[n] = client.Machine{Name: fmt.Sprintf("%s-%d", p.Name, n), Status: client.MachineStatusReady, K8sVersion: deref(c.ObservedKubernetesVersion)}
 	}
 	if f.onMachines != nil {
 		ms = f.onMachines(p, ms)
