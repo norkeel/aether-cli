@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -139,6 +140,45 @@ func TestClustersUpgradeWait(t *testing.T) {
 	}
 }
 
+// The cluster reads running again once its control plane has rolled; the
+// nodes roll after it. The wait goes on until every node is Ready on the
+// control plane's version and the old ones are gone.
+func TestClustersUpgradeWaitsForNodes(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.addPool(c, "default", 1, 1, 3)
+	suspended := h.api.addPool(c, "burst", 0, 0, 0)
+	suspended.SuspendedAt = new(time.Now())
+	reads := 0
+	h.api.onMachines = func(p *client.NodePool, ms []client.Machine) []client.Machine {
+		if p.Name != "default" {
+			t.Errorf("machines of the suspended pool %s were read", p.Name)
+		}
+		switch reads++; reads {
+		case 1: // the roll has not started; the next read finds Kubernetes unreadable
+			h.api.fail["GET /api/v1/organizations/*/clusters/*/nodepools/*/machines"] = 502
+			return []client.Machine{{Name: "old", Status: client.MachineStatusReady, K8sVersion: "v1.33.2"}}
+		case 2: // a surge node comes up
+			return []client.Machine{{Name: "old", Status: client.MachineStatusReady, K8sVersion: "v1.33.2"},
+				{Name: "new", Status: client.MachineStatusProvisioning}}
+		case 3: // the old node drains
+			return []client.Machine{{Name: "old", Status: client.MachineStatusDeleting, K8sVersion: "v1.33.2"},
+				{Name: "new", Status: client.MachineStatusReady, K8sVersion: "v1.34.1"}}
+		}
+		return ms
+	}
+	_, errOut, code := h.run("clusters", "upgrade", "web", "--to", "1.34", "--wait", "--timeout", "10s")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if want := "cluster web: running\nnodes of web: 0/1 nodes ready on the new version\nnodes of web: machine list unavailable, retrying\nnodes of web: 0/2 nodes ready on the new version\nnodes of web: 1/2 nodes ready on the new version\nnodes of web: 1/1 nodes ready on the new version\n"; !strings.Contains(errOut, want) {
+		t.Errorf("stderr = %q, want it to hold %q", errOut, want)
+	}
+	if reads != 4 {
+		t.Errorf("machines read %d times, want 4", reads)
+	}
+}
+
 func TestClustersUpgradeWaitWithoutObservedVersion(t *testing.T) {
 	h := newHarness(t).signedIn()
 	h.api.addCluster("web", false)
@@ -203,5 +243,16 @@ func TestClustersDeleteWithYes(t *testing.T) {
 	}
 	if got, _ := h.api.cluster(c.Id); got.Status != client.ClusterStatusDeleting {
 		t.Errorf("status = %s, want deleting", got.Status)
+	}
+}
+
+func TestClustersDeleteWaitStopsOnFailedTeardown(t *testing.T) {
+	h := newHarness(t).signedIn()
+	h.api.addCluster("web", false)
+	h.api.onClusterGet = func(c *client.Cluster) {
+		c.Status, c.StatusMessage = client.ClusterStatusFailed, new("volumes still attached")
+	}
+	if _, errOut, code := h.run("clusters", "delete", "web", "-y", "--wait"); code == 0 || !strings.Contains(errOut, "cluster web is failed: volumes still attached") {
+		t.Fatalf("cluster: exit %d, stderr %q", code, errOut)
 	}
 }

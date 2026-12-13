@@ -521,7 +521,9 @@ paths:
         members with the `owner` or `admin` role and is refused for API
         tokens; switching to `autocharge` additionally requires a default
         payment method. The change is recorded in the audit log as
-        `organization.payment_mode_changed`.
+        `organization.payment_mode_changed`. `billing_currency` is changed
+        the same way, under the same role rule, and recorded as
+        `organization.billing_currency_changed`.
       requestBody:
         required: true
         content:
@@ -2875,6 +2877,40 @@ paths:
         '403':
           $ref: '#/components/responses/OrgForbidden'
 
+  /api/v1/organizations/{orgID}/billing/fx-rate:
+    parameters:
+      - $ref: '#/components/parameters/OrgID'
+    get:
+      tags: [Billing]
+      operationId: getFXRate
+      summary: Get the latest euro to US dollar reference rate
+      description: >-
+        Returns the most recent euro foreign exchange reference rate for the
+        US dollar dated today or earlier, as the European Central Bank
+        published it, or `null` while none is stored. Prices are set in euro;
+        this is the rate the portal shows dollar prices at. An invoice paid
+        in US dollars is converted at the most recent rate published when it
+        is issued and keeps it (`Invoice.fx_rate`).
+      responses:
+        '200':
+          description: The latest rate, or `null`.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [fx_rate]
+                properties:
+                  fx_rate:
+                    oneOf:
+                      - $ref: '#/components/schemas/FXRate'
+                      - type: 'null'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/OrgForbidden'
+
   /api/v1/organizations/{orgID}/billing/budget:
     parameters:
       - $ref: '#/components/parameters/OrgID'
@@ -3038,7 +3074,7 @@ paths:
         - bearerPortalJwt: []
       summary: Pay an issued invoice
       description: |
-        Charges the invoice's `total_cents` to the organization's **default
+        Charges the invoice's `payable_cents`, in its `currency`, to the organization's **default
         payment method** — the caller cannot name another card. Restricted to
         members with the `owner` or `admin` role; API tokens are refused.
 
@@ -4573,7 +4609,7 @@ components:
 
     Organization:
       type: object
-      required: [id, name, slug, plan, payment_mode, created_at, updated_at]
+      required: [id, name, slug, plan, payment_mode, billing_currency, created_at, updated_at]
       properties:
         id:
           type: string
@@ -4610,6 +4646,26 @@ components:
             `null`) while the organization still carries the `manual` default
             that nobody chose. An automatic charge is only ever attempted for
             invoices issued at or after this instant.
+        billing_currency:
+          type: string
+          enum: [EUR, USD]
+          description: >-
+            The currency the organization pays its invoices in. `EUR` (the
+            default for every organization) or `USD`. Prices and every
+            invoice document stay in EUR; a USD invoice is additionally
+            converted at the ECB euro reference rate for USD, the most recent
+            one published when the invoice is issued, and the USD amount is
+            fixed on the invoice (`Invoice.payable_cents`). Applies to
+            invoices issued after it is set; an issued invoice keeps its own
+            `currency`. Always present. Changed with `billing_currency` on
+            updateOrganization.
+        billing_currency_set_at:
+          type: string
+          format: date-time
+          description: >-
+            When a member last chose `billing_currency` explicitly. Omitted
+            while the organization still carries the `EUR` default that
+            nobody chose.
         created_at:
           type: string
           format: date-time
@@ -4663,6 +4719,15 @@ components:
             unchanged. Requires the `owner` or `admin` role and is refused for
             API tokens (403); `autocharge` requires a default payment method
             (402 `payment_method_required`). Any other value is a 422.
+        billing_currency:
+          type: string
+          enum: [EUR, USD]
+          description: >-
+            Optional. Sets the currency the organization pays invoices in (see
+            `Organization.billing_currency`), from the next invoice issued;
+            omit it to leave the currency unchanged. Requires the `owner` or
+            `admin` role and is refused for API tokens (403). Any other value
+            is a 422.
 
     OrganizationList:
       type: object
@@ -4889,8 +4954,13 @@ components:
             `{budget_eur, spend_eur, threshold_pct, billing_month}`.
             `invoice.generated` fires at month close when an org's invoice is
             generated; its payload is
-            `{invoice_id, invoice_number, amount_cents, currency, period_start,
-            period_end}`. It also fires when an issued invoice is voided and
+            `{invoice_id, invoice_number, amount_cents, currency, payment_currency,
+            payment_amount_cents, fx_rate, fx_rate_date, period_start,
+            period_end}`. `amount_cents` and `currency` are the invoice total
+            in EUR, as always; `payment_currency` and `payment_amount_cents`
+            are what the invoice asks to be paid (the same as the total for a
+            EUR invoice), and `fx_rate` / `fx_rate_date` the ECB rate a USD
+            invoice was converted at (`null` for EUR). It also fires when an issued invoice is voided and
             re-issued under a new number (a discount code applied on Pay): that
             payload additionally carries `replaces_invoice_id`, the id of the
             voided invoice, so the same period arrives a second time and the
@@ -5680,7 +5750,18 @@ components:
 
     NodePoolStatus:
       type: string
-      enum: [provisioning, ready, scaling, deleting, failed]
+      description: >-
+        What the pool reconciler reports. `running` is the settled state: a
+        fixed pool runs its desired node count, an autoscaling pool at least
+        its minimum. `scaling` and `scaling-down` mean a fixed pool has fewer
+        or more ready nodes than it asks for, whatever the cause: a new
+        desired count, or a node being replaced. An autoscaling pool reports
+        neither, except while it is suspended (`suspended_at`), when it is
+        held at zero nodes like a fixed pool and reads `scaling-down` until
+        its nodes are gone.
+        `degraded` carries `status_message` and clears by itself once the
+        nodes recover; it is not terminal.
+      enum: [provisioning, running, scaling, scaling-down, degraded, deleting]
 
     NodeTaint:
       type: object
@@ -6735,10 +6816,33 @@ components:
             label makes the scope explicit so the total isn't mistaken for the
             whole bill.
 
+    FXRate:
+      type: object
+      description: >-
+        One published euro foreign exchange reference rate: `rate` units of
+        `currency` to 1 euro.
+      required: [currency, rate, rate_date, source]
+      properties:
+        currency:
+          type: string
+          enum: [USD]
+        rate:
+          type: string
+          description: The rate as a decimal string, as published.
+          example: '1.082'
+        rate_date:
+          type: string
+          format: date
+          description: The day the rate was published for.
+        source:
+          type: string
+          description: The publisher, `ECB` for the European Central Bank.
+          example: ECB
+
     DunningStatus:
       type: object
       description: The unpaid-invoice sequence running for an organization.
-      required: [stage, invoice_id, invoice_number, amount_cents, due_at, started_at, suspend_at, delete_at, suspended_at, deleted_at, paused_at]
+      required: [stage, invoice_id, invoice_number, amount_cents, currency, payable_cents, due_at, started_at, suspend_at, delete_at, suspended_at, deleted_at, paused_at]
       properties:
         stage:
           type: string
@@ -6752,7 +6856,15 @@ components:
         amount_cents:
           type: integer
           format: int64
-          description: The invoice total, in cents.
+          description: The invoice total, in EUR cents.
+        currency:
+          type: string
+          enum: [EUR, USD]
+          description: The currency the invoice is paid in (`Invoice.currency`).
+        payable_cents:
+          type: integer
+          format: int64
+          description: The amount owed, in minor units of `currency` (`Invoice.payable_cents`).
         due_at:
           type: string
           format: date-time
@@ -6948,6 +7060,11 @@ components:
         - tax_rate_bp
         - tax_note
         - total_cents
+        - currency
+        - payable_cents
+        - fx_rate
+        - fx_rate_date
+        - fx_source
         - status
         - issuer
         - buyer
@@ -6993,8 +7110,39 @@ components:
           type: integer
           format: int64
           description: >-
-            The amount owed, and exactly the amount a payment charges — there
-            is no separate charged amount.
+            The invoice total in EUR. For a EUR invoice it is the amount owed,
+            and exactly the amount a payment charges. For an invoice in
+            another currency the amount owed is `payable_cents`.
+        currency:
+          type: string
+          enum: [EUR, USD]
+          description: >-
+            The currency the invoice is paid in, fixed at issue from the
+            organization's `billing_currency`. The document (lines, tax,
+            total) is EUR either way. Clients must tolerate a value they do
+            not know.
+        payable_cents:
+          type: integer
+          format: int64
+          description: >-
+            The amount owed, in minor units of `currency`, and exactly the
+            amount a payment charges. Equal to `total_cents` for EUR; for USD
+            it is `total_cents` times `fx_rate`, rounded half up to the cent,
+            fixed at issue and never changed (a re-issued replacement keeps
+            the rate).
+        fx_rate:
+          type: [string, 'null']
+          description: >-
+            Units of `currency` per 1 EUR the total was converted at, as a
+            decimal string exactly as published (for example `1.0842`);
+            `null` for EUR.
+        fx_rate_date:
+          type: [string, 'null']
+          format: date
+          description: The day the rate was published for (`YYYY-MM-DD`); `null` for EUR.
+        fx_source:
+          type: [string, 'null']
+          description: The rate's publisher, `ECB` (the euro foreign exchange reference rates); `null` for EUR.
         status:
           type: string
           description: >-

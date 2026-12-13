@@ -288,11 +288,17 @@ later:  --label tier=web  --taint dedicated=gpu:NoSchedule`,
 	for _, n := range []string{"vcpus", "memory", "disk"} {
 		_ = cmd.MarkFlagRequired(n)
 	}
-	waitFlags(cmd, &wait, "the pool is ready")
+	waitFlags(cmd, &wait, "the pool runs its nodes")
 	return cmd
 }
 
-// waitPool polls until the pool is ready, failing when it fails.
+// poolFixed reports whether a pool runs a fixed node count rather than an
+// autoscaling range.
+func poolFixed(p client.NodePool) bool { return p.MinNodes == p.MaxNodes }
+
+// waitPool polls until the pool has settled: running, at its desired count
+// when fixed (the reads right after a scale still say running with the old
+// count) or at least its minimum when autoscaling. degraded is not terminal.
 func (a *app) waitPool(ctx context.Context, p poolRef, timeout time.Duration) (client.NodePool, error) {
 	pool := p.pool
 	err := a.poll(ctx, "node pool "+pool.Name, timeout, func(ctx context.Context) (string, bool, error) {
@@ -308,10 +314,17 @@ func (a *app) waitPool(ctx context.Context, p poolRef, timeout time.Duration) (c
 		}
 		status := fmt.Sprintf("%s, %d/%d nodes", pool.Status, pool.CurrentNodes, pool.DesiredNodes)
 		switch pool.Status {
-		case client.NodePoolStatusReady:
-			return status, pool.CurrentNodes == pool.DesiredNodes, nil
-		case client.NodePoolStatusFailed, client.NodePoolStatusDeleting:
-			return "", false, fmt.Errorf("node pool %s is %s: %s", pool.Name, pool.Status, str(pool.StatusMessage))
+		case client.NodePoolStatusRunning:
+			if poolFixed(pool) {
+				return status, pool.CurrentNodes == pool.DesiredNodes, nil
+			}
+			return status, pool.CurrentNodes >= pool.MinNodes, nil
+		case client.NodePoolStatusDegraded:
+			if m := str(pool.StatusMessage); m != "" {
+				status += ": " + m
+			}
+		case client.NodePoolStatusDeleting:
+			return "", false, fmt.Errorf("node pool %s is being deleted", pool.Name)
 		}
 		return status, false, nil
 	})
@@ -341,7 +354,7 @@ range changes. The result must satisfy min <= nodes <= max.`,
 			}
 			f := cmd.Flags()
 			var body client.UpdateNodePoolRequest
-			fixed := p.pool.MinNodes == p.pool.MaxNodes
+			fixed := poolFixed(p.pool)
 			if f.Changed("nodes") {
 				body.DesiredNodes = &nodes
 				// A fixed pool stays fixed: move its range with it, or the
@@ -374,7 +387,7 @@ range changes. The result must satisfy min <= nodes <= max.`,
 	f.IntVar(&minNodes, "min-nodes", 0, "autoscaling minimum")
 	f.IntVar(&maxNodes, "max-nodes", 0, "autoscaling maximum")
 	cmd.MarkFlagsOneRequired("nodes", "min-nodes", "max-nodes")
-	waitFlags(cmd, &wait, "the pool is ready")
+	waitFlags(cmd, &wait, "the pool runs its nodes")
 	return cmd
 }
 

@@ -353,6 +353,24 @@ func (e DailySpendResponseSeries) Valid() bool {
 	}
 }
 
+// Defines values for DunningStatusCurrency.
+const (
+	DunningStatusCurrencyEUR DunningStatusCurrency = "EUR"
+	DunningStatusCurrencyUSD DunningStatusCurrency = "USD"
+)
+
+// Valid indicates whether the value is a known member of the DunningStatusCurrency enum.
+func (e DunningStatusCurrency) Valid() bool {
+	switch e {
+	case DunningStatusCurrencyEUR:
+		return true
+	case DunningStatusCurrencyUSD:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for DunningStatusStage.
 const (
 	DunningStatusStageDeleted     DunningStatusStage = "deleted"
@@ -377,6 +395,57 @@ func (e DunningStatusStage) Valid() bool {
 	case DunningStatusStageReminded:
 		return true
 	case DunningStatusStageSuspended:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for FXRateCurrency.
+const (
+	FXRateCurrencyUSD FXRateCurrency = "USD"
+)
+
+// Valid indicates whether the value is a known member of the FXRateCurrency enum.
+func (e FXRateCurrency) Valid() bool {
+	switch e {
+	case FXRateCurrencyUSD:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for InvoiceCurrency.
+const (
+	InvoiceCurrencyEUR InvoiceCurrency = "EUR"
+	InvoiceCurrencyUSD InvoiceCurrency = "USD"
+)
+
+// Valid indicates whether the value is a known member of the InvoiceCurrency enum.
+func (e InvoiceCurrency) Valid() bool {
+	switch e {
+	case InvoiceCurrencyEUR:
+		return true
+	case InvoiceCurrencyUSD:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for InvoiceDetailCurrency.
+const (
+	InvoiceDetailCurrencyEUR InvoiceDetailCurrency = "EUR"
+	InvoiceDetailCurrencyUSD InvoiceDetailCurrency = "USD"
+)
+
+// Valid indicates whether the value is a known member of the InvoiceDetailCurrency enum.
+func (e InvoiceDetailCurrency) Valid() bool {
+	switch e {
+	case InvoiceDetailCurrencyEUR:
+		return true
+	case InvoiceDetailCurrencyUSD:
 		return true
 	default:
 		return false
@@ -451,25 +520,28 @@ func (e MemberRole) Valid() bool {
 
 // Defines values for NodePoolStatus.
 const (
+	NodePoolStatusDegraded     NodePoolStatus = "degraded"
 	NodePoolStatusDeleting     NodePoolStatus = "deleting"
-	NodePoolStatusFailed       NodePoolStatus = "failed"
 	NodePoolStatusProvisioning NodePoolStatus = "provisioning"
-	NodePoolStatusReady        NodePoolStatus = "ready"
+	NodePoolStatusRunning      NodePoolStatus = "running"
 	NodePoolStatusScaling      NodePoolStatus = "scaling"
+	NodePoolStatusScalingDown  NodePoolStatus = "scaling-down"
 )
 
 // Valid indicates whether the value is a known member of the NodePoolStatus enum.
 func (e NodePoolStatus) Valid() bool {
 	switch e {
-	case NodePoolStatusDeleting:
+	case NodePoolStatusDegraded:
 		return true
-	case NodePoolStatusFailed:
+	case NodePoolStatusDeleting:
 		return true
 	case NodePoolStatusProvisioning:
 		return true
-	case NodePoolStatusReady:
+	case NodePoolStatusRunning:
 		return true
 	case NodePoolStatusScaling:
+		return true
+	case NodePoolStatusScalingDown:
 		return true
 	default:
 		return false
@@ -542,6 +614,24 @@ func (e OrgDiscountSource) Valid() bool {
 	case AdminGrant:
 		return true
 	case Code:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OrganizationBillingCurrency.
+const (
+	OrganizationBillingCurrencyEUR OrganizationBillingCurrency = "EUR"
+	OrganizationBillingCurrencyUSD OrganizationBillingCurrency = "USD"
+)
+
+// Valid indicates whether the value is a known member of the OrganizationBillingCurrency enum.
+func (e OrganizationBillingCurrency) Valid() bool {
+	switch e {
+	case OrganizationBillingCurrencyEUR:
+		return true
+	case OrganizationBillingCurrencyUSD:
 		return true
 	default:
 		return false
@@ -773,6 +863,24 @@ func (e UpdateMemberRequestRole) Valid() bool {
 	case UpdateMemberRequestRoleOwner:
 		return true
 	case UpdateMemberRequestRoleViewer:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for UpdateOrganizationRequestBillingCurrency.
+const (
+	UpdateOrganizationRequestBillingCurrencyEUR UpdateOrganizationRequestBillingCurrency = "EUR"
+	UpdateOrganizationRequestBillingCurrencyUSD UpdateOrganizationRequestBillingCurrency = "USD"
+)
+
+// Valid indicates whether the value is a known member of the UpdateOrganizationRequestBillingCurrency enum.
+func (e UpdateOrganizationRequestBillingCurrency) Valid() bool {
+	switch e {
+	case UpdateOrganizationRequestBillingCurrencyEUR:
+		return true
+	case UpdateOrganizationRequestBillingCurrencyUSD:
 		return true
 	default:
 		return false
@@ -1709,8 +1817,11 @@ type DunningCancelRequest struct {
 
 // DunningStatus The unpaid-invoice sequence running for an organization.
 type DunningStatus struct {
-	// AmountCents The invoice total, in cents.
+	// AmountCents The invoice total, in EUR cents.
 	AmountCents int64 `json:"amount_cents"`
+
+	// Currency The currency the invoice is paid in (`Invoice.currency`).
+	Currency DunningStatusCurrency `json:"currency"`
 
 	// DeleteAt The day the clusters are deleted.
 	DeleteAt time.Time `json:"delete_at"`
@@ -1726,6 +1837,9 @@ type DunningStatus struct {
 	// PausedAt Set while the sequence is on hold: the provider paused it, or invoices cannot be paid in the portal. The dates do not hold until the hold ends, and move later by its length.
 	PausedAt *time.Time `json:"paused_at"`
 
+	// PayableCents The amount owed, in minor units of `currency` (`Invoice.payable_cents`).
+	PayableCents int64 `json:"payable_cents"`
+
 	// Stage The last step that was taken.
 	Stage DunningStatusStage `json:"stage"`
 
@@ -1738,6 +1852,9 @@ type DunningStatus struct {
 	// SuspendedAt Set once the worker node pools were scaled to zero.
 	SuspendedAt *time.Time `json:"suspended_at"`
 }
+
+// DunningStatusCurrency The currency the invoice is paid in (`Invoice.currency`).
+type DunningStatusCurrency string
 
 // DunningStatusStage The last step that was taken.
 type DunningStatusStage string
@@ -1767,18 +1884,51 @@ type ErrorResponse struct {
 	} `json:"error"`
 }
 
+// FXRate One published euro foreign exchange reference rate: `rate` units of `currency` to 1 euro.
+type FXRate struct {
+	Currency FXRateCurrency `json:"currency"`
+
+	// Rate The rate as a decimal string, as published.
+	//
+	// Example: 1.082
+	Rate string `json:"rate"`
+
+	// RateDate The day the rate was published for.
+	RateDate openapi_types.Date `json:"rate_date"`
+
+	// Source The publisher, `ECB` for the European Central Bank.
+	//
+	// Example: ECB
+	Source string `json:"source"`
+}
+
+// FXRateCurrency defines model for FXRate.Currency.
+type FXRateCurrency string
+
 // Invoice An invoice as issued. The document is this record: issuer, buyer and tax rule are frozen at issue time and an issued, numbered invoice is never edited — a change (a discount code applied to it) voids it and issues a replacement under the next number, the two linked by `replaces_invoice_id` / `replaced_by_invoice_id`. A billing period has exactly one invoice that is not `void`.
 type Invoice struct {
 	// Buyer The customer as they were when the invoice was issued. A historical record: every field is always present, as an empty string when it has no value. Contains personal data (names, addresses, email).
 	Buyer     InvoiceBuyer `json:"buyer"`
 	CreatedAt time.Time    `json:"created_at"`
 
+	// Currency The currency the invoice is paid in, fixed at issue from the organization's `billing_currency`. The document (lines, tax, total) is EUR either way. Clients must tolerate a value they do not know.
+	Currency InvoiceCurrency `json:"currency"`
+
 	// DiscountId The organization's discount (`OrgDiscount.id`) that was active when the invoice was issued, whether or not its scope matched any line; omitted when there was none. Provenance only — what the discount did is in each line's `discount_cents`.
 	DiscountId *openapi_types.UUID `json:"discount_id,omitempty"`
 
 	// DueClockStartAt Where the payment period counts from. Equal to `issued_at` for an invoice issued at month close, and copied unchanged onto a replacement, so re-issuing an invoice never extends the time to pay.
-	DueClockStartAt time.Time          `json:"due_clock_start_at"`
-	Id              openapi_types.UUID `json:"id"`
+	DueClockStartAt time.Time `json:"due_clock_start_at"`
+
+	// FxRate Units of `currency` per 1 EUR the total was converted at, as a decimal string exactly as published (for example `1.0842`); `null` for EUR.
+	FxRate *string `json:"fx_rate,omitempty"`
+
+	// FxRateDate The day the rate was published for (`YYYY-MM-DD`); `null` for EUR.
+	FxRateDate *openapi_types.Date `json:"fx_rate_date,omitempty"`
+
+	// FxSource The rate's publisher, `ECB` (the euro foreign exchange reference rates); `null` for EUR.
+	FxSource *string            `json:"fx_source,omitempty"`
+	Id       openapi_types.UUID `json:"id"`
 
 	// InvoiceNumber The customer-facing identity, `AE-YYYY-NNNN`, from a gapless series. Assigned once at issue and never reused; a re-issue gets the next number and the voided invoice keeps its own.
 	InvoiceNumber string `json:"invoice_number"`
@@ -1798,6 +1948,9 @@ type Invoice struct {
 
 	// PaidAt When the invoice was paid; omitted until it is.
 	PaidAt *time.Time `json:"paid_at,omitempty"`
+
+	// PayableCents The amount owed, in minor units of `currency`, and exactly the amount a payment charges. Equal to `total_cents` for EUR; for USD it is `total_cents` times `fx_rate`, rounded half up to the cent, fixed at issue and never changed (a re-issued replacement keeps the rate).
+	PayableCents int64 `json:"payable_cents"`
 
 	// PaymentAttempts How many payment attempts have been started for this invoice (automatic and manual together). Copied onto a replacement when the invoice is re-issued.
 	PaymentAttempts int `json:"payment_attempts"`
@@ -1827,12 +1980,15 @@ type Invoice struct {
 	// TaxRateBp The tax rate applied, in basis points (1900 = 19 %); 0 when no tax is charged.
 	TaxRateBp int `json:"tax_rate_bp"`
 
-	// TotalCents The amount owed, and exactly the amount a payment charges — there is no separate charged amount.
+	// TotalCents The invoice total in EUR. For a EUR invoice it is the amount owed, and exactly the amount a payment charges. For an invoice in another currency the amount owed is `payable_cents`.
 	TotalCents int64 `json:"total_cents"`
 
 	// VoidedAt When the invoice was voided; omitted unless `status` is `void`.
 	VoidedAt *time.Time `json:"voided_at,omitempty"`
 }
+
+// InvoiceCurrency The currency the invoice is paid in, fixed at issue from the organization's `billing_currency`. The document (lines, tax, total) is EUR either way. Clients must tolerate a value they do not know.
+type InvoiceCurrency string
 
 // InvoiceBuyer The customer as they were when the invoice was issued. A historical record: every field is always present, as an empty string when it has no value. Contains personal data (names, addresses, email).
 type InvoiceBuyer struct {
@@ -1855,12 +2011,24 @@ type InvoiceDetail struct {
 	Buyer     InvoiceBuyer `json:"buyer"`
 	CreatedAt time.Time    `json:"created_at"`
 
+	// Currency The currency the invoice is paid in, fixed at issue from the organization's `billing_currency`. The document (lines, tax, total) is EUR either way. Clients must tolerate a value they do not know.
+	Currency InvoiceDetailCurrency `json:"currency"`
+
 	// DiscountId The organization's discount (`OrgDiscount.id`) that was active when the invoice was issued, whether or not its scope matched any line; omitted when there was none. Provenance only — what the discount did is in each line's `discount_cents`.
 	DiscountId *openapi_types.UUID `json:"discount_id,omitempty"`
 
 	// DueClockStartAt Where the payment period counts from. Equal to `issued_at` for an invoice issued at month close, and copied unchanged onto a replacement, so re-issuing an invoice never extends the time to pay.
-	DueClockStartAt time.Time          `json:"due_clock_start_at"`
-	Id              openapi_types.UUID `json:"id"`
+	DueClockStartAt time.Time `json:"due_clock_start_at"`
+
+	// FxRate Units of `currency` per 1 EUR the total was converted at, as a decimal string exactly as published (for example `1.0842`); `null` for EUR.
+	FxRate *string `json:"fx_rate,omitempty"`
+
+	// FxRateDate The day the rate was published for (`YYYY-MM-DD`); `null` for EUR.
+	FxRateDate *openapi_types.Date `json:"fx_rate_date,omitempty"`
+
+	// FxSource The rate's publisher, `ECB` (the euro foreign exchange reference rates); `null` for EUR.
+	FxSource *string            `json:"fx_source,omitempty"`
+	Id       openapi_types.UUID `json:"id"`
 
 	// InvoiceNumber The customer-facing identity, `AE-YYYY-NNNN`, from a gapless series. Assigned once at issue and never reused; a re-issue gets the next number and the voided invoice keeps its own.
 	InvoiceNumber string `json:"invoice_number"`
@@ -1881,6 +2049,9 @@ type InvoiceDetail struct {
 
 	// PaidAt When the invoice was paid; omitted until it is.
 	PaidAt *time.Time `json:"paid_at,omitempty"`
+
+	// PayableCents The amount owed, in minor units of `currency`, and exactly the amount a payment charges. Equal to `total_cents` for EUR; for USD it is `total_cents` times `fx_rate`, rounded half up to the cent, fixed at issue and never changed (a re-issued replacement keeps the rate).
+	PayableCents int64 `json:"payable_cents"`
 
 	// PaymentAttempts How many payment attempts have been started for this invoice (automatic and manual together). Copied onto a replacement when the invoice is re-issued.
 	PaymentAttempts int `json:"payment_attempts"`
@@ -1910,12 +2081,15 @@ type InvoiceDetail struct {
 	// TaxRateBp The tax rate applied, in basis points (1900 = 19 %); 0 when no tax is charged.
 	TaxRateBp int `json:"tax_rate_bp"`
 
-	// TotalCents The amount owed, and exactly the amount a payment charges — there is no separate charged amount.
+	// TotalCents The invoice total in EUR. For a EUR invoice it is the amount owed, and exactly the amount a payment charges. For an invoice in another currency the amount owed is `payable_cents`.
 	TotalCents int64 `json:"total_cents"`
 
 	// VoidedAt When the invoice was voided; omitted unless `status` is `void`.
 	VoidedAt *time.Time `json:"voided_at,omitempty"`
 }
+
+// InvoiceDetailCurrency The currency the invoice is paid in, fixed at issue from the organization's `billing_currency`. The document (lines, tax, total) is EUR either way. Clients must tolerate a value they do not know.
+type InvoiceDetailCurrency string
 
 // InvoiceIssuer The selling entity as it was when the invoice was issued. A historical record: every field is always present, as an empty string when it has no value.
 type InvoiceIssuer struct {
@@ -2128,9 +2302,11 @@ type NodePool struct {
 	ScaleDownDelaySeconds *int `json:"scale_down_delay_seconds,omitempty"`
 
 	// ScaleDownUtilizationPercent A node counts as underutilised when its CPU and memory requests are both below this share of allocatable capacity. Omitted when the pool has none configured, which means the platform default of 50 applies.
-	ScaleDownUtilizationPercent *int           `json:"scale_down_utilization_percent,omitempty"`
-	Status                      NodePoolStatus `json:"status"`
-	StatusMessage               *string        `json:"status_message,omitempty"`
+	ScaleDownUtilizationPercent *int `json:"scale_down_utilization_percent,omitempty"`
+
+	// Status What the pool reconciler reports. `running` is the settled state: a fixed pool runs its desired node count, an autoscaling pool at least its minimum. `scaling` and `scaling-down` mean a fixed pool has fewer or more ready nodes than it asks for, whatever the cause: a new desired count, or a node being replaced. An autoscaling pool reports neither, except while it is suspended (`suspended_at`), when it is held at zero nodes like a fixed pool and reads `scaling-down` until its nodes are gone. `degraded` carries `status_message` and clears by itself once the nodes recover; it is not terminal.
+	Status        NodePoolStatus `json:"status"`
+	StatusMessage *string        `json:"status_message,omitempty"`
 
 	// SuspendedAt Present while the pool is suspended for an unpaid invoice, absent otherwise. A suspended pool runs no nodes, whatever `desired_nodes` and the autoscaling budget say: those keep the configured values, and the pool returns to them when the invoice is paid. While it is suspended the pool cannot be updated (409 `pool_suspended`) and is not billed.
 	SuspendedAt *time.Time `json:"suspended_at,omitempty"`
@@ -2144,7 +2320,7 @@ type NodePoolList struct {
 	NextCursor *string    `json:"next_cursor,omitempty"`
 }
 
-// NodePoolStatus defines model for NodePoolStatus.
+// NodePoolStatus What the pool reconciler reports. `running` is the settled state: a fixed pool runs its desired node count, an autoscaling pool at least its minimum. `scaling` and `scaling-down` mean a fixed pool has fewer or more ready nodes than it asks for, whatever the cause: a new desired count, or a node being replaced. An autoscaling pool reports neither, except while it is suspended (`suspended_at`), when it is held at zero nodes like a fixed pool and reads `scaling-down` until its nodes are gone. `degraded` carries `status_message` and clears by itself once the nodes recover; it is not terminal.
 type NodePoolStatus string
 
 // NodeTaint defines model for NodeTaint.
@@ -2203,10 +2379,15 @@ type OrgDiscountSource string
 
 // Organization defines model for Organization.
 type Organization struct {
-	BillingEmail *string            `json:"billing_email,omitempty"`
-	CreatedAt    time.Time          `json:"created_at"`
-	Id           openapi_types.UUID `json:"id"`
-	Name         string             `json:"name"`
+	// BillingCurrency The currency the organization pays its invoices in. `EUR` (the default for every organization) or `USD`. Prices and every invoice document stay in EUR; a USD invoice is additionally converted at the ECB euro reference rate for USD, the most recent one published when the invoice is issued, and the USD amount is fixed on the invoice (`Invoice.payable_cents`). Applies to invoices issued after it is set; an issued invoice keeps its own `currency`. Always present. Changed with `billing_currency` on updateOrganization.
+	BillingCurrency OrganizationBillingCurrency `json:"billing_currency"`
+
+	// BillingCurrencySetAt When a member last chose `billing_currency` explicitly. Omitted while the organization still carries the `EUR` default that nobody chose.
+	BillingCurrencySetAt *time.Time         `json:"billing_currency_set_at,omitempty"`
+	BillingEmail         *string            `json:"billing_email,omitempty"`
+	CreatedAt            time.Time          `json:"created_at"`
+	Id                   openapi_types.UUID `json:"id"`
+	Name                 string             `json:"name"`
 
 	// PaymentMode How the organization's issued invoices are paid. `manual` (the default for every organization): a member pays each invoice through the pay endpoint. `autocharge`: the default payment method is charged automatically when an invoice is issued. Always present. Changed with `payment_mode` on updateOrganization.
 	PaymentMode OrganizationPaymentMode `json:"payment_mode"`
@@ -2220,6 +2401,9 @@ type Organization struct {
 	UpdatedAt time.Time `json:"updated_at"`
 	VatId     *string   `json:"vat_id,omitempty"`
 }
+
+// OrganizationBillingCurrency The currency the organization pays its invoices in. `EUR` (the default for every organization) or `USD`. Prices and every invoice document stay in EUR; a USD invoice is additionally converted at the ECB euro reference rate for USD, the most recent one published when the invoice is issued, and the USD amount is fixed on the invoice (`Invoice.payable_cents`). Applies to invoices issued after it is set; an issued invoice keeps its own `currency`. Always present. Changed with `billing_currency` on updateOrganization.
+type OrganizationBillingCurrency string
 
 // OrganizationPaymentMode How the organization's issued invoices are paid. `manual` (the default for every organization): a member pays each invoice through the pay endpoint. `autocharge`: the default payment method is charged automatically when an invoice is issued. Always present. Changed with `payment_mode` on updateOrganization.
 type OrganizationPaymentMode string
@@ -2623,6 +2807,9 @@ type UpdateNodePoolRequest struct {
 
 // UpdateOrganizationRequest defines model for UpdateOrganizationRequest.
 type UpdateOrganizationRequest struct {
+	// BillingCurrency Optional. Sets the currency the organization pays invoices in (see `Organization.billing_currency`), from the next invoice issued; omit it to leave the currency unchanged. Requires the `owner` or `admin` role and is refused for API tokens (403). Any other value is a 422.
+	BillingCurrency *UpdateOrganizationRequestBillingCurrency `json:"billing_currency,omitempty"`
+
 	// BillingEmail Where invoices and payment notices are sent. One plain email address (ASCII, no display name, no list, at a host name), such as `billing@example.com`; anything else is a 422. An empty string clears it, and mail then goes to the organization's owner.
 	BillingEmail *string `json:"billing_email,omitempty"`
 	Name         *string `json:"name,omitempty"`
@@ -2632,6 +2819,9 @@ type UpdateOrganizationRequest struct {
 	Slug        *string                               `json:"slug,omitempty"`
 	VatId       *string                               `json:"vat_id,omitempty"`
 }
+
+// UpdateOrganizationRequestBillingCurrency Optional. Sets the currency the organization pays invoices in (see `Organization.billing_currency`), from the next invoice issued; omit it to leave the currency unchanged. Requires the `owner` or `admin` role and is refused for API tokens (403). Any other value is a 422.
+type UpdateOrganizationRequestBillingCurrency string
 
 // UpdateOrganizationRequestPaymentMode Optional. Sets how the organization's issued invoices are paid (see `Organization.payment_mode`); omit it to leave the mode unchanged. Requires the `owner` or `admin` role and is refused for API tokens (403); `autocharge` requires a default payment method (402 `payment_method_required`). Any other value is a 422.
 type UpdateOrganizationRequestPaymentMode string
@@ -2735,7 +2925,7 @@ type Webhook struct {
 	// Enabled Disabled webhooks receive no deliveries.
 	Enabled bool `json:"enabled"`
 
-	// Events Subscribed event types, validated against the catalog: `cluster.created`, `cluster.ready`, `cluster.upgraded`, `cluster.degraded`, `cluster.deleted`, `node.replaced`, `usage.alert`, `invoice.generated`, `ticket.updated` — or exactly `["*"]` to subscribe to every catalog type. `usage.alert` fires once per budget threshold crossed in a month; its payload is `{budget_eur, spend_eur, threshold_pct, billing_month}`. `invoice.generated` fires at month close when an org's invoice is generated; its payload is `{invoice_id, invoice_number, amount_cents, currency, period_start, period_end}`. It also fires when an issued invoice is voided and re-issued under a new number (a discount code applied on Pay): that payload additionally carries `replaces_invoice_id`, the id of the voided invoice, so the same period arrives a second time and the earlier invoice must be reversed, not added to. The field is absent from a month-close event. `ticket.updated` fires whenever a support ticket is created, receives a new message, or changes status; its payload is `{ticket_id, status, severity, category, last_message_author_type, updated_at}` where `last_message_author_type` is `tenant` or `provider` for a message event and empty (`""`) for a status-only change.
+	// Events Subscribed event types, validated against the catalog: `cluster.created`, `cluster.ready`, `cluster.upgraded`, `cluster.degraded`, `cluster.deleted`, `node.replaced`, `usage.alert`, `invoice.generated`, `ticket.updated` — or exactly `["*"]` to subscribe to every catalog type. `usage.alert` fires once per budget threshold crossed in a month; its payload is `{budget_eur, spend_eur, threshold_pct, billing_month}`. `invoice.generated` fires at month close when an org's invoice is generated; its payload is `{invoice_id, invoice_number, amount_cents, currency, payment_currency, payment_amount_cents, fx_rate, fx_rate_date, period_start, period_end}`. `amount_cents` and `currency` are the invoice total in EUR, as always; `payment_currency` and `payment_amount_cents` are what the invoice asks to be paid (the same as the total for a EUR invoice), and `fx_rate` / `fx_rate_date` the ECB rate a USD invoice was converted at (`null` for EUR). It also fires when an issued invoice is voided and re-issued under a new number (a discount code applied on Pay): that payload additionally carries `replaces_invoice_id`, the id of the voided invoice, so the same period arrives a second time and the earlier invoice must be reversed, not added to. The field is absent from a month-close event. `ticket.updated` fires whenever a support ticket is created, receives a new message, or changes status; its payload is `{ticket_id, status, severity, category, last_message_author_type, updated_at}` where `last_message_author_type` is `tenant` or `provider` for a message event and empty (`""`) for a status-only change.
 	Events []string           `json:"events"`
 	Id     openapi_types.UUID `json:"id"`
 	OrgId  openapi_types.UUID `json:"org_id"`
@@ -3735,7 +3925,7 @@ type ClientInterface interface {
 
 	// UpdateOrganizationWithBody Update an organization
 	//
-	// Updates the organization. There is no PATCH: this PUT is also how `payment_mode` is changed. Changing `payment_mode` is restricted to members with the `owner` or `admin` role and is refused for API tokens; switching to `autocharge` additionally requires a default payment method. The change is recorded in the audit log as `organization.payment_mode_changed`.
+	// Updates the organization. There is no PATCH: this PUT is also how `payment_mode` is changed. Changing `payment_mode` is restricted to members with the `owner` or `admin` role and is refused for API tokens; switching to `autocharge` additionally requires a default payment method. The change is recorded in the audit log as `organization.payment_mode_changed`. `billing_currency` is changed the same way, under the same role rule, and recorded as `organization.billing_currency_changed`.
 	//
 	// Takes any type of body and a specified content type.
 	//
@@ -3744,7 +3934,7 @@ type ClientInterface interface {
 
 	// UpdateOrganization Update an organization
 	//
-	// Updates the organization. There is no PATCH: this PUT is also how `payment_mode` is changed. Changing `payment_mode` is restricted to members with the `owner` or `admin` role and is refused for API tokens; switching to `autocharge` additionally requires a default payment method. The change is recorded in the audit log as `organization.payment_mode_changed`.
+	// Updates the organization. There is no PATCH: this PUT is also how `payment_mode` is changed. Changing `payment_mode` is restricted to members with the `owner` or `admin` role and is refused for API tokens; switching to `autocharge` additionally requires a default payment method. The change is recorded in the audit log as `organization.payment_mode_changed`. `billing_currency` is changed the same way, under the same role rule, and recorded as `organization.billing_currency_changed`.
 	//
 	// Takes a body of the `application/json` content type.
 	//
@@ -3871,6 +4061,13 @@ type ClientInterface interface {
 	// Corresponds with GET /api/v1/organizations/{orgID}/billing/dunning (the `GetDunningStatus` operationId).
 	GetDunningStatus(ctx context.Context, orgID OrgID, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// GetFXRate Get the latest euro to US dollar reference rate
+	//
+	// Returns the most recent euro foreign exchange reference rate for the US dollar dated today or earlier, as the European Central Bank published it, or `null` while none is stored. Prices are set in euro; this is the rate the portal shows dollar prices at. An invoice paid in US dollars is converted at the most recent rate published when it is issued and keeps it (`Invoice.fx_rate`).
+	//
+	// Corresponds with GET /api/v1/organizations/{orgID}/billing/fx-rate (the `GetFXRate` operationId).
+	GetFXRate(ctx context.Context, orgID OrgID, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// ListInvoices List invoices
 	//
 	// Corresponds with GET /api/v1/organizations/{orgID}/billing/invoices (the `ListInvoices` operationId).
@@ -3883,7 +4080,7 @@ type ClientInterface interface {
 
 	// CreateInvoicePaymentWithBody Pay an issued invoice
 	//
-	// Charges the invoice's `total_cents` to the organization's **default
+	// Charges the invoice's `payable_cents`, in its `currency`, to the organization's **default
 	// payment method** — the caller cannot name another card. Restricted to
 	// members with the `owner` or `admin` role; API tokens are refused.
 	//
@@ -3943,7 +4140,7 @@ type ClientInterface interface {
 
 	// CreateInvoicePayment Pay an issued invoice
 	//
-	// Charges the invoice's `total_cents` to the organization's **default
+	// Charges the invoice's `payable_cents`, in its `currency`, to the organization's **default
 	// payment method** — the caller cannot name another card. Restricted to
 	// members with the `owner` or `admin` role; API tokens are refused.
 	//
@@ -5372,7 +5569,7 @@ func (c *Client) GetOrganization(ctx context.Context, orgID OrgID, reqEditors ..
 
 // UpdateOrganizationWithBody Update an organization
 //
-// Updates the organization. There is no PATCH: this PUT is also how `payment_mode` is changed. Changing `payment_mode` is restricted to members with the `owner` or `admin` role and is refused for API tokens; switching to `autocharge` additionally requires a default payment method. The change is recorded in the audit log as `organization.payment_mode_changed`.
+// Updates the organization. There is no PATCH: this PUT is also how `payment_mode` is changed. Changing `payment_mode` is restricted to members with the `owner` or `admin` role and is refused for API tokens; switching to `autocharge` additionally requires a default payment method. The change is recorded in the audit log as `organization.payment_mode_changed`. `billing_currency` is changed the same way, under the same role rule, and recorded as `organization.billing_currency_changed`.
 //
 // Takes any type of body and a specified content type.
 //
@@ -5391,7 +5588,7 @@ func (c *Client) UpdateOrganizationWithBody(ctx context.Context, orgID OrgID, co
 
 // UpdateOrganization Update an organization
 //
-// Updates the organization. There is no PATCH: this PUT is also how `payment_mode` is changed. Changing `payment_mode` is restricted to members with the `owner` or `admin` role and is refused for API tokens; switching to `autocharge` additionally requires a default payment method. The change is recorded in the audit log as `organization.payment_mode_changed`.
+// Updates the organization. There is no PATCH: this PUT is also how `payment_mode` is changed. Changing `payment_mode` is restricted to members with the `owner` or `admin` role and is refused for API tokens; switching to `autocharge` additionally requires a default payment method. The change is recorded in the audit log as `organization.payment_mode_changed`. `billing_currency` is changed the same way, under the same role rule, and recorded as `organization.billing_currency_changed`.
 //
 // Takes a body of the `application/json` content type.
 //
@@ -5688,6 +5885,23 @@ func (c *Client) GetDunningStatus(ctx context.Context, orgID OrgID, reqEditors .
 	return c.Client.Do(req)
 }
 
+// GetFXRate Get the latest euro to US dollar reference rate
+//
+// Returns the most recent euro foreign exchange reference rate for the US dollar dated today or earlier, as the European Central Bank published it, or `null` while none is stored. Prices are set in euro; this is the rate the portal shows dollar prices at. An invoice paid in US dollars is converted at the most recent rate published when it is issued and keeps it (`Invoice.fx_rate`).
+//
+// Corresponds with GET /api/v1/organizations/{orgID}/billing/fx-rate (the `GetFXRate` operationId).
+func (c *Client) GetFXRate(ctx context.Context, orgID OrgID, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetFXRateRequest(c.Server, orgID)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
 // ListInvoices List invoices
 //
 // Corresponds with GET /api/v1/organizations/{orgID}/billing/invoices (the `ListInvoices` operationId).
@@ -5720,7 +5934,7 @@ func (c *Client) GetInvoice(ctx context.Context, orgID OrgID, invoiceID InvoiceI
 
 // CreateInvoicePaymentWithBody Pay an issued invoice
 //
-// Charges the invoice's `total_cents` to the organization's **default
+// Charges the invoice's `payable_cents`, in its `currency`, to the organization's **default
 // payment method** — the caller cannot name another card. Restricted to
 // members with the `owner` or `admin` role; API tokens are refused.
 //
@@ -5790,7 +6004,7 @@ func (c *Client) CreateInvoicePaymentWithBody(ctx context.Context, orgID OrgID, 
 
 // CreateInvoicePayment Pay an issued invoice
 //
-// Charges the invoice's `total_cents` to the organization's **default
+// Charges the invoice's `payable_cents`, in its `currency`, to the organization's **default
 // payment method** — the caller cannot name another card. Restricted to
 // members with the `owner` or `admin` role; API tokens are refused.
 //
@@ -9137,6 +9351,40 @@ func NewGetDunningStatusRequest(server string, orgID OrgID) (*http.Request, erro
 	}
 
 	operationPath := "/api/v1/organizations/" + pathParam0 + "/billing/dunning"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewGetFXRateRequest constructs an http.Request for the GetFXRate method
+func NewGetFXRateRequest(server string, orgID OrgID) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "orgID", orgID, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: "uuid"})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/api/v1/organizations/" + pathParam0 + "/billing/fx-rate"
 	if operationPath[0] == '/' {
 		operationPath = "." + operationPath
 	}
@@ -13133,7 +13381,7 @@ type ClientWithResponsesInterface interface {
 
 	// UpdateOrganizationWithBodyWithResponse Update an organization
 	//
-	// Updates the organization. There is no PATCH: this PUT is also how `payment_mode` is changed. Changing `payment_mode` is restricted to members with the `owner` or `admin` role and is refused for API tokens; switching to `autocharge` additionally requires a default payment method. The change is recorded in the audit log as `organization.payment_mode_changed`.
+	// Updates the organization. There is no PATCH: this PUT is also how `payment_mode` is changed. Changing `payment_mode` is restricted to members with the `owner` or `admin` role and is refused for API tokens; switching to `autocharge` additionally requires a default payment method. The change is recorded in the audit log as `organization.payment_mode_changed`. `billing_currency` is changed the same way, under the same role rule, and recorded as `organization.billing_currency_changed`.
 	//
 	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
 	//
@@ -13142,7 +13390,7 @@ type ClientWithResponsesInterface interface {
 
 	// UpdateOrganizationWithResponse Update an organization
 	//
-	// Updates the organization. There is no PATCH: this PUT is also how `payment_mode` is changed. Changing `payment_mode` is restricted to members with the `owner` or `admin` role and is refused for API tokens; switching to `autocharge` additionally requires a default payment method. The change is recorded in the audit log as `organization.payment_mode_changed`.
+	// Updates the organization. There is no PATCH: this PUT is also how `payment_mode` is changed. Changing `payment_mode` is restricted to members with the `owner` or `admin` role and is refused for API tokens; switching to `autocharge` additionally requires a default payment method. The change is recorded in the audit log as `organization.payment_mode_changed`. `billing_currency` is changed the same way, under the same role rule, and recorded as `organization.billing_currency_changed`.
 	//
 	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
 	//
@@ -13289,6 +13537,15 @@ type ClientWithResponsesInterface interface {
 	// Corresponds with GET /api/v1/organizations/{orgID}/billing/dunning (the `GetDunningStatus` operationId).
 	GetDunningStatusWithResponse(ctx context.Context, orgID OrgID, reqEditors ...RequestEditorFn) (*GetDunningStatusResponse, error)
 
+	// GetFXRateWithResponse Get the latest euro to US dollar reference rate
+	//
+	// Returns the most recent euro foreign exchange reference rate for the US dollar dated today or earlier, as the European Central Bank published it, or `null` while none is stored. Prices are set in euro; this is the rate the portal shows dollar prices at. An invoice paid in US dollars is converted at the most recent rate published when it is issued and keeps it (`Invoice.fx_rate`).
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /api/v1/organizations/{orgID}/billing/fx-rate (the `GetFXRate` operationId).
+	GetFXRateWithResponse(ctx context.Context, orgID OrgID, reqEditors ...RequestEditorFn) (*GetFXRateResponse, error)
+
 	// ListInvoicesWithResponse List invoices
 	//
 	// Returns a wrapper object for the known response body format(s).
@@ -13305,7 +13562,7 @@ type ClientWithResponsesInterface interface {
 
 	// CreateInvoicePaymentWithBodyWithResponse Pay an issued invoice
 	//
-	// Charges the invoice's `total_cents` to the organization's **default
+	// Charges the invoice's `payable_cents`, in its `currency`, to the organization's **default
 	// payment method** — the caller cannot name another card. Restricted to
 	// members with the `owner` or `admin` role; API tokens are refused.
 	//
@@ -13365,7 +13622,7 @@ type ClientWithResponsesInterface interface {
 
 	// CreateInvoicePaymentWithResponse Pay an issued invoice
 	//
-	// Charges the invoice's `total_cents` to the organization's **default
+	// Charges the invoice's `payable_cents`, in its `currency`, to the organization's **default
 	// payment method** — the caller cannot name another card. Restricted to
 	// members with the `owner` or `admin` role; API tokens are refused.
 	//
@@ -16708,6 +16965,72 @@ func (r GetDunningStatusResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r GetDunningStatusResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type GetFXRateResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *struct {
+		FxRate *FXRate `json:"fx_rate,omitempty"`
+	}
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *OrgForbidden
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r GetFXRateResponse) GetJSON200() *struct {
+	FxRate *FXRate `json:"fx_rate,omitempty"`
+} {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r GetFXRateResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r GetFXRateResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r GetFXRateResponse) GetJSON403() *OrgForbidden {
+	return r.JSON403
+}
+
+// GetBody returns the raw response body bytes
+func (r GetFXRateResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r GetFXRateResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetFXRateResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GetFXRateResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -22307,7 +22630,7 @@ func (c *ClientWithResponses) GetOrganizationWithResponse(ctx context.Context, o
 
 // UpdateOrganizationWithBodyWithResponse Update an organization
 //
-// Updates the organization. There is no PATCH: this PUT is also how `payment_mode` is changed. Changing `payment_mode` is restricted to members with the `owner` or `admin` role and is refused for API tokens; switching to `autocharge` additionally requires a default payment method. The change is recorded in the audit log as `organization.payment_mode_changed`.
+// Updates the organization. There is no PATCH: this PUT is also how `payment_mode` is changed. Changing `payment_mode` is restricted to members with the `owner` or `admin` role and is refused for API tokens; switching to `autocharge` additionally requires a default payment method. The change is recorded in the audit log as `organization.payment_mode_changed`. `billing_currency` is changed the same way, under the same role rule, and recorded as `organization.billing_currency_changed`.
 //
 // Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
 //
@@ -22322,7 +22645,7 @@ func (c *ClientWithResponses) UpdateOrganizationWithBodyWithResponse(ctx context
 
 // UpdateOrganizationWithResponse Update an organization
 //
-// Updates the organization. There is no PATCH: this PUT is also how `payment_mode` is changed. Changing `payment_mode` is restricted to members with the `owner` or `admin` role and is refused for API tokens; switching to `autocharge` additionally requires a default payment method. The change is recorded in the audit log as `organization.payment_mode_changed`.
+// Updates the organization. There is no PATCH: this PUT is also how `payment_mode` is changed. Changing `payment_mode` is restricted to members with the `owner` or `admin` role and is refused for API tokens; switching to `autocharge` additionally requires a default payment method. The change is recorded in the audit log as `organization.payment_mode_changed`. `billing_currency` is changed the same way, under the same role rule, and recorded as `organization.billing_currency_changed`.
 //
 // Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
 //
@@ -22571,6 +22894,21 @@ func (c *ClientWithResponses) GetDunningStatusWithResponse(ctx context.Context, 
 	return ParseGetDunningStatusResponse(rsp)
 }
 
+// GetFXRateWithResponse Get the latest euro to US dollar reference rate
+//
+// Returns the most recent euro foreign exchange reference rate for the US dollar dated today or earlier, as the European Central Bank published it, or `null` while none is stored. Prices are set in euro; this is the rate the portal shows dollar prices at. An invoice paid in US dollars is converted at the most recent rate published when it is issued and keeps it (`Invoice.fx_rate`).
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /api/v1/organizations/{orgID}/billing/fx-rate (the `GetFXRate` operationId).
+func (c *ClientWithResponses) GetFXRateWithResponse(ctx context.Context, orgID OrgID, reqEditors ...RequestEditorFn) (*GetFXRateResponse, error) {
+	rsp, err := c.GetFXRate(ctx, orgID, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetFXRateResponse(rsp)
+}
+
 // ListInvoicesWithResponse List invoices
 //
 // Returns a wrapper object for the known response body format(s).
@@ -22599,7 +22937,7 @@ func (c *ClientWithResponses) GetInvoiceWithResponse(ctx context.Context, orgID 
 
 // CreateInvoicePaymentWithBodyWithResponse Pay an issued invoice
 //
-// Charges the invoice's `total_cents` to the organization's **default
+// Charges the invoice's `payable_cents`, in its `currency`, to the organization's **default
 // payment method** — the caller cannot name another card. Restricted to
 // members with the `owner` or `admin` role; API tokens are refused.
 //
@@ -22665,7 +23003,7 @@ func (c *ClientWithResponses) CreateInvoicePaymentWithBodyWithResponse(ctx conte
 
 // CreateInvoicePaymentWithResponse Pay an issued invoice
 //
-// Charges the invoice's `total_cents` to the organization's **default
+// Charges the invoice's `payable_cents`, in its `currency`, to the organization's **default
 // payment method** — the caller cannot name another card. Restricted to
 // members with the `owner` or `admin` role; API tokens are refused.
 //
@@ -25955,6 +26293,55 @@ func ParseGetDunningStatusResponse(rsp *http.Response) (*GetDunningStatusRespons
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
 		var dest struct {
 			Dunning *DunningStatus `json:"dunning"`
+		}
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest OrgForbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseGetFXRateResponse parses an HTTP response from a GetFXRateWithResponse call
+func ParseGetFXRateResponse(rsp *http.Response) (*GetFXRateResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetFXRateResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest struct {
+			FxRate *FXRate `json:"fx_rate,omitempty"`
 		}
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
 			return nil, err

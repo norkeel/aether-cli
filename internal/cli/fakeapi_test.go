@@ -68,6 +68,10 @@ type fakeAPI struct {
 	// response, so a hook that must hold a value sets it on every call.
 	onClusterGet func(*client.Cluster)
 	onPoolGet    func(*client.NodePool)
+	// onMachines, when set, replaces a pool's machine list. By default a
+	// pool has current_nodes machines, Ready on the version the control
+	// plane reports.
+	onMachines func(*client.NodePool, []client.Machine) []client.Machine
 	// fail maps "METHOD path-pattern" (path.Match syntax) to a status the
 	// next matching request is answered with, once. A pattern still here
 	// when the test ends fails it.
@@ -136,7 +140,7 @@ func (f *fakeAPI) addPool(c *client.Cluster, name string, min, desired, max int)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	p := &client.NodePool{Id: uuid.New(), ClusterId: c.Id, Name: name, Vcpus: 2, MemoryGb: 4, DiskGb: 40,
-		MinNodes: min, DesiredNodes: desired, MaxNodes: max, CurrentNodes: desired, Status: client.NodePoolStatusReady}
+		MinNodes: min, DesiredNodes: desired, MaxNodes: max, CurrentNodes: desired, Status: client.NodePoolStatusRunning}
 	f.pools[c.Id] = append(f.pools[c.Id], p)
 	return p
 }
@@ -420,16 +424,34 @@ func (f *fakeAPI) serveCluster(w http.ResponseWriter, r *http.Request, c *client
 			NodeLabels: req.NodeLabels, NodeTaints: req.NodeTaints, Status: client.NodePoolStatusProvisioning}
 		f.pools[c.Id] = append(f.pools[c.Id], p)
 		writeJSON(w, 202, p)
-	case len(rest) == 2 && rest[0] == "nodepools":
+	case len(rest) >= 2 && rest[0] == "nodepools":
 		i := slices.IndexFunc(f.pools[c.Id], func(p *client.NodePool) bool { return p.Id.String() == rest[1] })
-		if i < 0 {
+		switch {
+		case i < 0:
 			apiError(w, 404, "not_found", "pool not found")
-			return
+		case len(rest) == 3 && rest[2] == "machines" && r.Method == http.MethodGet:
+			f.serveMachines(w, c, f.pools[c.Id][i])
+		case len(rest) == 2:
+			f.servePool(w, r, c, i, body)
+		default:
+			apiError(w, 404, "not_found", "no route "+r.URL.Path)
 		}
-		f.servePool(w, r, c, i, body)
 	default:
 		apiError(w, 404, "not_found", "no route "+r.URL.Path)
 	}
+}
+
+// serveMachines lists a pool's machines: current_nodes of them, Ready on the
+// version the control plane reports, unless onMachines says otherwise.
+func (f *fakeAPI) serveMachines(w http.ResponseWriter, c *client.Cluster, p *client.NodePool) {
+	ms := make([]client.Machine, p.CurrentNodes)
+	for n := range ms {
+		ms[n] = client.Machine{Name: fmt.Sprintf("%s-%d", p.Name, n), Status: client.MachineStatusReady, K8sVersion: str(c.ObservedKubernetesVersion)}
+	}
+	if f.onMachines != nil {
+		ms = f.onMachines(p, ms)
+	}
+	writeJSON(w, 200, client.MachineList{Items: ms})
 }
 
 func (f *fakeAPI) servePool(w http.ResponseWriter, r *http.Request, c *client.Cluster, i int, body []byte) {
@@ -456,7 +478,7 @@ func (f *fakeAPI) servePool(w http.ResponseWriter, r *http.Request, c *client.Cl
 					p.CurrentNodes--
 				}
 				if p.CurrentNodes == p.DesiredNodes {
-					p.Status = client.NodePoolStatusReady
+					p.Status = client.NodePoolStatusRunning
 				}
 			}()
 		}

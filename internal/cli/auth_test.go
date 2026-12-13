@@ -137,9 +137,9 @@ func TestAuthLogout(t *testing.T) {
 
 func TestAuthStatusWithoutToken(t *testing.T) {
 	h := newHarness(t)
-	out, _, code := h.run("auth", "status")
-	if code != 0 || !strings.Contains(out, "none (run `norkeel auth login`)") || !strings.Contains(out, h.env["NORKEEL_CONFIG"]) {
-		t.Fatalf("exit %d, stdout %q", code, out)
+	out, errOut, code := h.run("auth", "status")
+	if code == 0 || errOut != "Error: not signed in\n" || !strings.Contains(out, "none (run `norkeel auth login`)") || !strings.Contains(out, h.env["NORKEEL_CONFIG"]) {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
 	}
 	if requests := h.api.requestCount(); requests != 0 {
 		t.Errorf("status without a token made %d requests", requests)
@@ -150,7 +150,7 @@ func TestAuthStatusWithoutToken(t *testing.T) {
 	}
 	h.env["NORKEEL_ENDPOINT"] = "https://api.example"
 	out, _, code = h.run("auth", "status")
-	if code != 0 || !strings.Contains(out, "none for this endpoint (the saved token is for "+h.api.srv.URL) {
+	if code == 0 || !strings.Contains(out, "none for this endpoint (the saved token is for "+h.api.srv.URL) {
 		t.Fatalf("other endpoint: exit %d, stdout %q", code, out)
 	}
 }
