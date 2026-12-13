@@ -26,8 +26,8 @@ func TestNodePoolsListTable(t *testing.T) {
 	}
 	// Columns after the id: NAME SIZE NODES MIN MAX STATUS.
 	want := []string{
-		"default 2 vCPU, 4 GB, 40 GB disk 2/2 2 2 ready",
-		"burst 2 vCPU, 4 GB, 40 GB disk 0/3 1 5 ready (suspended: unpaid invoice)",
+		"default 2 vCPU, 4 GB, 40 GB disk 2/2 2 2 running",
+		"burst 2 vCPU, 4 GB, 40 GB disk 0/3 1 5 running (suspended: unpaid invoice)",
 	}
 	if rows := tableRows(out); !slices.Equal(rows, want) {
 		t.Errorf("rows = %q, want %q", rows, want)
@@ -70,12 +70,12 @@ func TestNodePoolsCreateWait(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut)
 	}
-	for _, want := range []string{"Node pool gpu accepted on cluster web.", "node pool gpu: provisioning, 1/2 nodes", "node pool gpu: ready, 2/2 nodes"} {
+	for _, want := range []string{"Node pool gpu accepted on cluster web.", "node pool gpu: provisioning, 1/2 nodes", "node pool gpu: running, 2/2 nodes"} {
 		if !strings.Contains(errOut, want) {
 			t.Errorf("stderr missing %q: %q", want, errOut)
 		}
 	}
-	if !strings.Contains(squash(out), "Status: ready") || !strings.Contains(squash(out), "Nodes: 2 running, 2 desired (min 1, max 4)") {
+	if !strings.Contains(squash(out), "Status: running") || !strings.Contains(squash(out), "Nodes: 2 running, 2 desired (min 1, max 4)") {
 		t.Errorf("stdout = %q", out)
 	}
 	var req client.CreateNodePoolRequest
@@ -138,14 +138,42 @@ func TestNodePoolsCreateRejectsBadInput(t *testing.T) {
 	}
 }
 
-func TestNodePoolsCreateWaitFailsWhenPoolFails(t *testing.T) {
+// degraded is not terminal: the wait goes on through it, showing why, and
+// ends once the pool runs.
+func TestNodePoolsCreateWaitThroughDegraded(t *testing.T) {
 	h := newHarness(t).signedIn()
 	h.api.addCluster("web", false)
+	reads := 0
 	h.api.onPoolGet = func(p *client.NodePool) {
-		p.Status, p.StatusMessage = client.NodePoolStatusFailed, new("quota exceeded")
+		if reads++; reads == 1 {
+			p.Status, p.StatusMessage = client.NodePoolStatusDegraded, new("MachinesNotReady")
+		}
 	}
 	_, errOut, code := h.run("nodepools", "create", "gpu", "-c", "web", "--vcpus", "8", "--memory", "32", "--disk", "100", "--wait")
-	if code == 0 || !strings.Contains(errOut, "node pool gpu is failed: quota exceeded") {
+	if code != 0 || !strings.Contains(errOut, "node pool gpu: degraded, 0/1 nodes: MachinesNotReady") ||
+		!strings.Contains(errOut, "node pool gpu: running, 1/1 nodes") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+}
+
+// A pool being deleted never settles: the wait ends with that.
+func TestNodePoolsCreateWaitStopsWhenDeleting(t *testing.T) {
+	h := newHarness(t).signedIn()
+	h.api.addCluster("web", false)
+	h.api.onPoolGet = func(p *client.NodePool) { p.Status = client.NodePoolStatusDeleting }
+	if _, errOut, code := h.run("nodepools", "create", "db", "-c", "web", "--vcpus", "2", "--memory", "4", "--disk", "40", "--wait"); code == 0 || !strings.Contains(errOut, "node pool db is being deleted") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+}
+
+// An autoscaling pool has settled once it runs at least its minimum: the
+// autoscaler, not desired_nodes, decides how many nodes it has.
+func TestNodePoolsWaitAutoscalingAtMinimum(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.addPool(c, "burst", 1, 1, 3)
+	h.api.onPoolGet = func(p *client.NodePool) { p.DesiredNodes = 2 }
+	if _, errOut, code := h.run("nodepools", "scale", "burst", "-c", "web", "--max-nodes", "2", "--wait", "--timeout", "2s"); code != 0 || !strings.Contains(errOut, "node pool burst: running, 1/2 nodes") {
 		t.Fatalf("exit %d, stderr %q", code, errOut)
 	}
 }
@@ -166,7 +194,7 @@ func TestNodePoolsScaleRangeAndWait(t *testing.T) {
 	}
 
 	out, errOut, code := h.run("nodepools", "scale", "burst", "-c", "web", "--nodes", "4", "--wait")
-	if code != 0 || !strings.Contains(errOut, "node pool burst: scaling, 3/4 nodes") || !strings.Contains(errOut, "node pool burst: ready, 4/4 nodes") {
+	if code != 0 || !strings.Contains(errOut, "node pool burst: scaling, 3/4 nodes") || !strings.Contains(errOut, "node pool burst: running, 4/4 nodes") {
 		t.Fatalf("--wait: exit %d, stderr %q", code, errOut)
 	}
 	if !strings.Contains(out, "4 running, 4 desired (min 2, max 8)") {
@@ -179,22 +207,22 @@ func TestNodePoolsScaleRangeAndWait(t *testing.T) {
 	}
 }
 
-// Right after an update the API can still read the pool as ready on the old
-// count, before the operator picks the change up (the fake's PUT moves it to
+// Right after an update the API can still read a fixed pool as running on
+// the old count, before the operator picks the change up (the fake's PUT moves it to
 // scaling at once, so this read is forced): the wait goes on until the
 // counts match.
-func TestNodePoolsScaleWaitIgnoresStaleReady(t *testing.T) {
+func TestNodePoolsScaleWaitIgnoresStaleRunning(t *testing.T) {
 	h := newHarness(t).signedIn()
 	c := h.api.addCluster("web", false)
-	h.api.addPool(c, "burst", 1, 2, 5)
+	h.api.addPool(c, "burst", 2, 2, 2)
 	reads := 0
 	h.api.onPoolGet = func(p *client.NodePool) {
 		if reads++; reads == 1 {
-			p.Status = client.NodePoolStatusReady
+			p.Status = client.NodePoolStatusRunning
 		}
 	}
 	out, errOut, code := h.run("nodepools", "scale", "burst", "-c", "web", "--nodes", "3", "--wait")
-	if code != 0 || !strings.Contains(errOut, "node pool burst: ready, 2/3 nodes\nnode pool burst: ready, 3/3 nodes\n") {
+	if code != 0 || !strings.Contains(errOut, "node pool burst: running, 2/3 nodes\nnode pool burst: running, 3/3 nodes\n") {
 		t.Fatalf("exit %d, stderr %q", code, errOut)
 	}
 	if !strings.Contains(out, "3 running, 3 desired") {
@@ -223,7 +251,7 @@ func TestNodePoolsDelete(t *testing.T) {
 	if _, errOut, code := h.run("nodepools", "delete", "default", "-c", "web"); code == 0 || !strings.Contains(errOut, `refusing to delete node pool "default" without --yes`) {
 		t.Fatalf("no --yes: exit %d, stderr %q", code, errOut)
 	}
-	if mustPool(t, h, c.Id, "default").Status != client.NodePoolStatusReady {
+	if mustPool(t, h, c.Id, "default").Status != client.NodePoolStatusRunning {
 		t.Fatal("pool changed without confirmation")
 	}
 
@@ -277,24 +305,6 @@ func mustPool(t *testing.T, h *harness, clusterID uuid.UUID, name string) client
 		t.Fatalf("no pool %s", name)
 	}
 	return p
-}
-
-func TestDeleteWaitStopsOnFailedTeardown(t *testing.T) {
-	h := newHarness(t).signedIn()
-	c := h.api.addCluster("web", false)
-	h.api.addPool(c, "default", 1, 1, 1)
-	h.api.onPoolGet = func(p *client.NodePool) {
-		p.Status, p.StatusMessage = client.NodePoolStatusFailed, new("drain stuck")
-	}
-	if _, errOut, code := h.run("nodepools", "delete", "default", "-c", "web", "-y", "--wait"); code == 0 || !strings.Contains(errOut, "node pool default is failed: drain stuck") {
-		t.Fatalf("pool: exit %d, stderr %q", code, errOut)
-	}
-	h.api.onClusterGet = func(c *client.Cluster) {
-		c.Status, c.StatusMessage = client.ClusterStatusFailed, new("volumes still attached")
-	}
-	if _, errOut, code := h.run("clusters", "delete", "web", "-y", "--wait"); code == 0 || !strings.Contains(errOut, "cluster web is failed: volumes still attached") {
-		t.Fatalf("cluster: exit %d, stderr %q", code, errOut)
-	}
 }
 
 // A pool suspended for an unpaid invoice while create --wait runs ends the

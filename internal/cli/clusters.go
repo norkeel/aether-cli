@@ -1,13 +1,16 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/norkeel/aether-cli/internal/apiclient"
 	"github.com/norkeel/aether-cli/internal/client"
 	"github.com/norkeel/aether-cli/internal/output"
 )
@@ -229,8 +232,21 @@ after the control plane.`,
 				fmt.Fprintf(a.errOut, "Warning: some node pools were not updated yet: %s\n", e)
 			}
 			if wait.on {
+				// One deadline for both halves: --timeout bounds the whole wait.
+				deadline := time.Now().Add(wait.timeout)
 				t.cluster = cl
 				if cl, err = a.waitCluster(ctx, t, wait.timeout, to); err != nil {
+					return err
+				}
+				t.cluster = cl
+				// What is left of --timeout, rounded so a give-up message reads
+				// "after 12m3s" rather than a nanosecond remainder. None left
+				// means the control plane took all of it.
+				left := time.Until(deadline).Round(time.Millisecond)
+				if left <= 0 {
+					return fmt.Errorf("gave up waiting for nodes of %s after %s: the control plane took all of it; the operation goes on in the background", cl.Name, wait.timeout)
+				}
+				if err := a.waitNodes(ctx, t, left, to); err != nil {
 					return err
 				}
 			}
@@ -239,7 +255,7 @@ after the control plane.`,
 	}
 	cmd.Flags().StringVar(&to, "to", "", "target version, e.g. 1.34 (see `norkeel versions`)")
 	_ = cmd.MarkFlagRequired("to")
-	waitFlags(cmd, &wait, "the cluster is running again")
+	waitFlags(cmd, &wait, "the control plane and every node run the new version")
 	return cmd
 }
 
@@ -285,6 +301,62 @@ script pass --yes.`,
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "do not ask for confirmation")
 	waitFlags(cmd, &wait, "the cluster is gone")
 	return cmd
+}
+
+// waitNodes polls until every node of the cluster's running pools is Ready
+// on the version the control plane reached: the nodes roll after it. A
+// machine list the API could not read from Kubernetes (502, or 503/504 from a
+// backend or gateway) is retried on the next poll rather than ending the
+// wait, and so is a pool that went away after it was listed (404). A cluster
+// that fails or is being deleted ends the wait, as in waitCluster.
+func (a *app) waitNodes(ctx context.Context, t target, timeout time.Duration, to string) error {
+	// The control plane's exact version, so a patch asked for as a bare
+	// minor is not taken as done while the nodes run the old patch.
+	want := cmp.Or(strings.TrimPrefix(str(t.cluster.ObservedKubernetesVersion), "v"), to)
+	return a.poll(ctx, "nodes of "+t.cluster.Name, timeout, func(ctx context.Context) (string, bool, error) {
+		cr, err := t.c.GetClusterWithResponse(ctx, t.org, t.cluster.Id)
+		if err := check(cr, err, 200); err != nil {
+			return "", false, err
+		}
+		// A deleting cluster's pools all read deleting and are skipped, which
+		// would count as 0/0 nodes done.
+		switch cl := cr.JSON200; cl.Status {
+		case client.ClusterStatusFailed, client.ClusterStatusDeleting:
+			return "", false, fmt.Errorf("cluster %s is %s: %s", cl.Name, cl.Status, str(cl.StatusMessage))
+		}
+		pools, err := a.listPools(ctx, t)
+		if err != nil {
+			return "", false, err
+		}
+		total, done := 0, 0
+		for _, p := range pools {
+			// A suspended pool runs no nodes, and a deleting one goes away.
+			if p.SuspendedAt != nil || p.Status == client.NodePoolStatusDeleting {
+				continue
+			}
+			r, err := t.c.ListNodePoolMachinesWithResponse(ctx, t.org, t.cluster.Id, p.Id)
+			if err := check(r, err, 200); err != nil {
+				switch {
+				case apiclient.IsNotFound(err):
+					// The pool went away since it was listed: the next poll
+					// lists the pools again.
+					return "node pool " + p.Name + " went away, listing again", false, nil
+				case apiclient.IsStatus(err, http.StatusBadGateway),
+					apiclient.IsStatus(err, http.StatusServiceUnavailable),
+					apiclient.IsStatus(err, http.StatusGatewayTimeout):
+					return "machine list unavailable, retrying", false, nil
+				}
+				return "", false, err
+			}
+			for _, m := range r.JSON200.Items {
+				total++
+				if m.Status == client.MachineStatusReady && versionReached(m.K8sVersion, want) {
+					done++
+				}
+			}
+		}
+		return fmt.Sprintf("%d/%d nodes ready on the new version", done, total), done == total, nil
+	})
 }
 
 // versionReached reports whether an observed version ("v1.34.2" or

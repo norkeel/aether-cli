@@ -194,7 +194,10 @@ func (a *app) authStatusCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
 		Short: "Show the endpoint, where the token comes from, and the organization",
-		Args:  cobra.NoArgs,
+		Long: `Show the endpoint, where the token comes from, and the organization.
+It exits non-zero when there is no token for the endpoint, so a script can
+check  norkeel auth status >/dev/null  before it runs other commands.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			st := struct {
 				Endpoint     string               `json:"endpoint"`
@@ -232,6 +235,13 @@ func (a *app) authStatusCmd() *cobra.Command {
 			// first things to check then. The lookup's error is the one to
 			// report; a print error only matters when there is none.
 			printErr := a.printObject(st, pairs)
+			if a.s.Token == "" {
+				noToken := errors.New("not signed in")
+				if a.s.SavedEndpoint != "" {
+					noToken = fmt.Errorf("not signed in to %s (the saved token is for %s)", a.s.Endpoint, a.s.SavedEndpoint)
+				}
+				return cmp.Or(printErr, noToken)
+			}
 			return cmp.Or(orgErr, printErr)
 		},
 	}

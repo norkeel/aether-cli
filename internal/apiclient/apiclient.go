@@ -108,9 +108,12 @@ func (e *Error) Error() string {
 }
 
 // IsNotFound reports whether err is an API 404.
-func IsNotFound(err error) bool {
+func IsNotFound(err error) bool { return IsStatus(err, http.StatusNotFound) }
+
+// IsStatus reports whether err is an API error response with this status.
+func IsStatus(err error, status int) bool {
 	var e *Error
-	return errors.As(err, &e) && e.Status == http.StatusNotFound
+	return errors.As(err, &e) && e.Status == status
 }
 
 // Check returns nil when the response status is one of want, and an *Error

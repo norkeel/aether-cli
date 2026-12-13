@@ -19,7 +19,8 @@ func (a *app) networkCmd() *cobra.Command {
 		Short: "Show and change who may reach a cluster's API (authorized networks)",
 		Long: `A cluster's authorized networks are the source addresses (CIDRs) allowed
 to reach its Kubernetes API, on the public endpoint and through the Norkeel
-API. An empty list accepts every address; credentials still apply.
+API. An empty list accepts every address; credentials still apply. A
+change takes effect within about half a minute.
 
 A bare address is taken as a single host (/32 or /128). The API matches
 IPv4 clients against IPv4 networks, so allow and set read an IPv4-mapped
