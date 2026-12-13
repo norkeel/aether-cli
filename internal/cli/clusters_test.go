@@ -179,6 +179,47 @@ func TestClustersUpgradeWaitsForNodes(t *testing.T) {
 	}
 }
 
+// A machine list the API cannot serve for a moment (503) or a pool that went
+// away after it was listed (404) does not end the wait: the next poll tries
+// again.
+func TestClustersUpgradeWaitRetriesMachineList(t *testing.T) {
+	for _, tc := range []struct {
+		name, status string
+		code         int
+	}{
+		{"unavailable", "machine list unavailable, retrying", 503},
+		{"pool gone", "node pool default went away, listing again", 404},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t).signedIn()
+			c := h.api.addCluster("web", false)
+			h.api.addPool(c, "default", 1, 1, 1)
+			h.api.fail["GET /api/v1/organizations/*/clusters/*/nodepools/*/machines"] = tc.code
+			_, errOut, code := h.run("clusters", "upgrade", "web", "--to", "1.34", "--wait", "--timeout", "10s")
+			if want := "nodes of web: " + tc.status + "\nnodes of web: 1/1 nodes ready on the new version\n"; code != 0 || !strings.Contains(errOut, want) {
+				t.Fatalf("exit %d, stderr %q, want it to hold %q", code, errOut, want)
+			}
+		})
+	}
+}
+
+// A cluster deleted while its nodes roll ends the wait: its pools all read
+// deleting and are skipped, which must not count as every node done.
+func TestClustersUpgradeWaitStopsWhenClusterDeleted(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.addPool(c, "default", 1, 1, 1)
+	h.api.onMachines = func(p *client.NodePool, _ []client.Machine) []client.Machine {
+		c.Status, p.Status = client.ClusterStatusDeleting, client.NodePoolStatusDeleting
+		h.api.getsUntilGone[c.Id] = 5
+		return []client.Machine{{Name: "old", Status: client.MachineStatusReady, K8sVersion: "v1.33.2"}}
+	}
+	_, errOut, code := h.run("clusters", "upgrade", "web", "--to", "1.34", "--wait", "--timeout", "10s")
+	if code == 0 || !strings.Contains(errOut, "cluster web is deleting") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+}
+
 func TestClustersUpgradeWaitWithoutObservedVersion(t *testing.T) {
 	h := newHarness(t).signedIn()
 	h.api.addCluster("web", false)

@@ -239,7 +239,14 @@ after the control plane.`,
 					return err
 				}
 				t.cluster = cl
-				if err := a.waitNodes(ctx, t, time.Until(deadline), to); err != nil {
+				// What is left of --timeout, rounded so a give-up message reads
+				// "after 12m3s" rather than a nanosecond remainder. None left
+				// means the control plane took all of it.
+				left := time.Until(deadline).Round(time.Millisecond)
+				if left <= 0 {
+					return fmt.Errorf("gave up waiting for nodes of %s after %s: the control plane took all of it; the operation goes on in the background", cl.Name, wait.timeout)
+				}
+				if err := a.waitNodes(ctx, t, left, to); err != nil {
 					return err
 				}
 			}
@@ -298,13 +305,25 @@ script pass --yes.`,
 
 // waitNodes polls until every node of the cluster's running pools is Ready
 // on the version the control plane reached: the nodes roll after it. A
-// machine list the API could not read from Kubernetes (502) is retried on
-// the next poll rather than ending the wait.
+// machine list the API could not read from Kubernetes (502, or 503/504 from a
+// backend or gateway) is retried on the next poll rather than ending the
+// wait, and so is a pool that went away after it was listed (404). A cluster
+// that fails or is being deleted ends the wait, as in waitCluster.
 func (a *app) waitNodes(ctx context.Context, t target, timeout time.Duration, to string) error {
 	// The control plane's exact version, so a patch asked for as a bare
 	// minor is not taken as done while the nodes run the old patch.
 	want := cmp.Or(strings.TrimPrefix(str(t.cluster.ObservedKubernetesVersion), "v"), to)
 	return a.poll(ctx, "nodes of "+t.cluster.Name, timeout, func(ctx context.Context) (string, bool, error) {
+		cr, err := t.c.GetClusterWithResponse(ctx, t.org, t.cluster.Id)
+		if err := check(cr, err, 200); err != nil {
+			return "", false, err
+		}
+		// A deleting cluster's pools all read deleting and are skipped, which
+		// would count as 0/0 nodes done.
+		switch cl := cr.JSON200; cl.Status {
+		case client.ClusterStatusFailed, client.ClusterStatusDeleting:
+			return "", false, fmt.Errorf("cluster %s is %s: %s", cl.Name, cl.Status, str(cl.StatusMessage))
+		}
 		pools, err := a.listPools(ctx, t)
 		if err != nil {
 			return "", false, err
@@ -317,7 +336,14 @@ func (a *app) waitNodes(ctx context.Context, t target, timeout time.Duration, to
 			}
 			r, err := t.c.ListNodePoolMachinesWithResponse(ctx, t.org, t.cluster.Id, p.Id)
 			if err := check(r, err, 200); err != nil {
-				if apiclient.IsStatus(err, http.StatusBadGateway) {
+				switch {
+				case apiclient.IsNotFound(err):
+					// The pool went away since it was listed: the next poll
+					// lists the pools again.
+					return "node pool " + p.Name + " went away, listing again", false, nil
+				case apiclient.IsStatus(err, http.StatusBadGateway),
+					apiclient.IsStatus(err, http.StatusServiceUnavailable),
+					apiclient.IsStatus(err, http.StatusGatewayTimeout):
 					return "machine list unavailable, retrying", false, nil
 				}
 				return "", false, err

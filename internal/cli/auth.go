@@ -236,7 +236,11 @@ check  norkeel auth status >/dev/null  before it runs other commands.`,
 			// report; a print error only matters when there is none.
 			printErr := a.printObject(st, pairs)
 			if a.s.Token == "" {
-				return cmp.Or(printErr, errors.New("not signed in"))
+				noToken := errors.New("not signed in")
+				if a.s.SavedEndpoint != "" {
+					noToken = fmt.Errorf("not signed in to %s (the saved token is for %s)", a.s.Endpoint, a.s.SavedEndpoint)
+				}
+				return cmp.Or(printErr, noToken)
 			}
 			return cmp.Or(orgErr, printErr)
 		},

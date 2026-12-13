@@ -149,9 +149,10 @@ func TestAuthStatusWithoutToken(t *testing.T) {
 		t.Fatalf("login: exit %d: %s", code, errOut)
 	}
 	h.env["NORKEEL_ENDPOINT"] = "https://api.example"
-	out, _, code = h.run("auth", "status")
-	if code == 0 || !strings.Contains(out, "none for this endpoint (the saved token is for "+h.api.srv.URL) {
-		t.Fatalf("other endpoint: exit %d, stdout %q", code, out)
+	out, errOut, code = h.run("auth", "status")
+	if code == 0 || !strings.Contains(out, "none for this endpoint (the saved token is for "+h.api.srv.URL) ||
+		!strings.Contains(errOut, "Error: not signed in to https://api.example (the saved token is for "+h.api.srv.URL) {
+		t.Fatalf("other endpoint: exit %d, stdout %q, stderr %q", code, out, errOut)
 	}
 }
 
