@@ -27,7 +27,7 @@ func TestNodePoolsListTable(t *testing.T) {
 	// Columns after the id: NAME SIZE NODES MIN MAX STATUS.
 	want := []string{
 		"default 2 vCPU, 4 GB, 40 GB disk 2/2 2 2 running",
-		"burst 2 vCPU, 4 GB, 40 GB disk 0/3 1 5 running (suspended: unpaid invoice)",
+		"burst 2 vCPU, 4 GB, 40 GB disk 0 1 5 running (suspended: unpaid invoice)",
 	}
 	if rows := tableRows(out); !slices.Equal(rows, want) {
 		t.Errorf("rows = %q, want %q", rows, want)
@@ -47,7 +47,7 @@ func TestNodePoolsGet(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("%s: exit %d: %s", ref, code, errOut)
 		}
-		for _, want := range []string{"Name: gpu", "Nodes: 1 running, 1 desired (autoscaling, min 1, max 3)",
+		for _, want := range []string{"Name: gpu", "Nodes: 1 running (autoscaling, min 1, max 3)",
 			"Status message: 1 node draining", "Labels: accel=a100, tier=web",
 			"Taints: dedicated=gpu:NoSchedule, spot:NoExecute"} {
 			if !strings.Contains(squash(out), want) {
@@ -70,12 +70,12 @@ func TestNodePoolsCreateWait(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut)
 	}
-	for _, want := range []string{"Node pool gpu accepted on cluster web.", "node pool gpu: provisioning, 1/2 nodes", "node pool gpu: running, 2/2 nodes"} {
+	for _, want := range []string{"Node pool gpu accepted on cluster web.", "node pool gpu: provisioning, 1 node (min 1, max 4)", "node pool gpu: running, 2 nodes (min 1, max 4)"} {
 		if !strings.Contains(errOut, want) {
 			t.Errorf("stderr missing %q: %q", want, errOut)
 		}
 	}
-	if !strings.Contains(squash(out), "Status: running") || !strings.Contains(squash(out), "Nodes: 2 running, 2 desired (autoscaling, min 1, max 4)") {
+	if !strings.Contains(squash(out), "Status: running") || !strings.Contains(squash(out), "Nodes: 2 running (autoscaling, min 1, max 4)") {
 		t.Errorf("stdout = %q", out)
 	}
 	var req client.CreateNodePoolRequest
@@ -177,7 +177,7 @@ func TestNodePoolsWaitAutoscalingAtMinimum(t *testing.T) {
 	c := h.api.addCluster("web", false)
 	h.api.addPool(c, "burst", 1, 1, 3)
 	h.api.onPoolGet = func(p *client.NodePool) { p.DesiredNodes = 2 }
-	if _, errOut, code := h.run("nodepools", "scale", "burst", "-c", "web", "--max-nodes", "2", "--wait", "--timeout", "2s"); code != 0 || !strings.Contains(errOut, "node pool burst: running, 1/2 nodes") {
+	if _, errOut, code := h.run("nodepools", "scale", "burst", "-c", "web", "--max-nodes", "2", "--wait", "--timeout", "2s"); code != 0 || !strings.Contains(errOut, "node pool burst: running, 1 node (min 1, max 2)") {
 		t.Fatalf("exit %d, stderr %q", code, errOut)
 	}
 }
@@ -201,11 +201,14 @@ func TestNodePoolsScaleRangeAndWait(t *testing.T) {
 	}
 
 	out, errOut, code := h.run("nodepools", "scale", "burst", "-c", "web", "--nodes", "4", "--wait")
-	if code != 0 || !strings.Contains(errOut, "node pool burst: scaling, 3/4 nodes") || !strings.Contains(errOut, "node pool burst: running, 4/4 nodes") {
+	if code != 0 || !strings.Contains(errOut, "node pool burst: scaling, 3 nodes (min 2, max 8)") || !strings.Contains(errOut, "node pool burst: running, 4 nodes (min 2, max 8)") {
 		t.Fatalf("--wait: exit %d, stderr %q", code, errOut)
 	}
-	if !strings.Contains(out, "4 running, 4 desired (autoscaling, min 2, max 8)") {
+	if !strings.Contains(out, "4 running (autoscaling, min 2, max 8)") {
 		t.Errorf("stdout = %q", out)
+	}
+	if !strings.Contains(errOut, "Node pool burst autoscales: the autoscaler sets its node count between 2 and 8") {
+		t.Errorf("no note that --nodes does not move an autoscaling pool: stderr %q", errOut)
 	}
 	// A count alone leaves the stored budget as it is.
 	req = nil

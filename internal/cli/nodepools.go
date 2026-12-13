@@ -67,10 +67,13 @@ func (a *app) resolvePool(ctx context.Context, clusterRef, ref string) (poolRef,
 func poolTable(ps []client.NodePool) output.Table {
 	t := output.Table{Header: []string{"ID", "NAME", "SIZE", "NODES", "MIN", "MAX", "STATUS"}}
 	for _, p := range ps {
-		lo, hi, _ := poolBounds(p)
+		lo, hi, auto := poolBounds(p)
+		nodes := strconv.Itoa(p.CurrentNodes)
+		if !auto {
+			nodes += "/" + strconv.Itoa(p.DesiredNodes)
+		}
 		t.Rows = append(t.Rows, []string{p.Id.String(), p.Name, poolSize(p),
-			fmt.Sprintf("%d/%d", p.CurrentNodes, p.DesiredNodes),
-			strconv.Itoa(lo), strconv.Itoa(hi), poolStatus(p)})
+			nodes, strconv.Itoa(lo), strconv.Itoa(hi), poolStatus(p)})
 	}
 	return t
 }
@@ -98,11 +101,13 @@ func (a *app) printPool(p client.NodePool) error {
 }
 
 func poolFields(p client.NodePool) [][2]string {
-	nodes := fmt.Sprintf("%d running, %d desired", p.CurrentNodes, p.DesiredNodes)
+	var nodes string
 	if lo, hi, auto := poolBounds(p); auto {
-		nodes += fmt.Sprintf(" (autoscaling, min %d, max %d)", lo, hi)
+		// desired_nodes is only where it started: the autoscaler moves the
+		// pool without changing it.
+		nodes = fmt.Sprintf("%d running (autoscaling, min %d, max %d)", p.CurrentNodes, lo, hi)
 	} else {
-		nodes += " (fixed)"
+		nodes = fmt.Sprintf("%d running, %d desired (fixed)", p.CurrentNodes, p.DesiredNodes)
 	}
 	pairs := [][2]string{
 		{"ID", p.Id.String()},
@@ -344,6 +349,14 @@ func hasBudget(p client.NodePool) bool {
 
 func ceilDiv(a, b int) int { return (a + b - 1) / b }
 
+// countNodes is n with the right noun: "1 node", "3 nodes".
+func countNodes(n int) string {
+	if n == 1 {
+		return "1 node"
+	}
+	return strconv.Itoa(n) + " nodes"
+}
+
 // nodeRange overlays --min-nodes/--max-nodes on the range lo..hi and returns
 // the new range and the desired count, which moves into the range unless
 // --nodes gave it.
@@ -382,10 +395,15 @@ func (a *app) waitPool(ctx context.Context, p poolRef, timeout time.Duration) (c
 		if pool.SuspendedAt != nil {
 			return "", false, poolSuspendedErr(pool)
 		}
-		status := fmt.Sprintf("%s, %d/%d nodes", pool.Status, pool.CurrentNodes, pool.DesiredNodes)
+		lo, hi, auto := poolBounds(pool)
+		var status string
+		if auto {
+			status = fmt.Sprintf("%s, %s (min %d, max %d)", pool.Status, countNodes(pool.CurrentNodes), lo, hi)
+		} else {
+			status = fmt.Sprintf("%s, %d/%d nodes", pool.Status, pool.CurrentNodes, pool.DesiredNodes)
+		}
 		switch pool.Status {
 		case client.NodePoolStatusRunning:
-			lo, _, auto := poolBounds(pool)
 			if auto {
 				return status, pool.CurrentNodes >= lo, nil
 			}
@@ -431,6 +449,10 @@ the desired count moves into the new range.`,
 			des := p.pool.DesiredNodes
 			if f.Changed("nodes") {
 				des = nodes
+				if auto && !ranged {
+					fmt.Fprintf(a.errOut, "Node pool %s autoscales: the autoscaler sets its node count between %d and %d, and --nodes only changes the count it started at. Change the range with --min-nodes/--max-nodes.\n",
+						p.pool.Name, lo, hi)
+				}
 				// A fixed pool's range moves with the count: alone it stays
 				// fixed, next to a bound the range widens to take the count
 				// in, or the API rejects it as outside min..max.
