@@ -47,7 +47,7 @@ func TestNodePoolsGet(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("%s: exit %d: %s", ref, code, errOut)
 		}
-		for _, want := range []string{"Name: gpu", "Nodes: 1 running, 1 desired (min 1, max 3)",
+		for _, want := range []string{"Name: gpu", "Nodes: 1 running, 1 desired (autoscaling, min 1, max 3)",
 			"Status message: 1 node draining", "Labels: accel=a100, tier=web",
 			"Taints: dedicated=gpu:NoSchedule, spot:NoExecute"} {
 			if !strings.Contains(squash(out), want) {
@@ -75,7 +75,7 @@ func TestNodePoolsCreateWait(t *testing.T) {
 			t.Errorf("stderr missing %q: %q", want, errOut)
 		}
 	}
-	if !strings.Contains(squash(out), "Status: running") || !strings.Contains(squash(out), "Nodes: 2 running, 2 desired (min 1, max 4)") {
+	if !strings.Contains(squash(out), "Status: running") || !strings.Contains(squash(out), "Nodes: 2 running, 2 desired (autoscaling, min 1, max 4)") {
 		t.Errorf("stdout = %q", out)
 	}
 	var req client.CreateNodePoolRequest
@@ -86,6 +86,10 @@ func TestNodePoolsCreateWait(t *testing.T) {
 		req.DesiredNodes == nil || *req.DesiredNodes != 2 || req.MinNodes == nil || *req.MinNodes != 1 ||
 		req.MaxNodes == nil || *req.MaxNodes != 4 {
 		t.Errorf("request = %+v", req)
+	}
+	// The budget is what makes the API autoscale: 1 to 4 nodes of 8 vCPU, 32 GB.
+	if deref(req.MinVcpus) != 8 || deref(req.MaxVcpus) != 32 || deref(req.MinMemoryGb) != 32 || deref(req.MaxMemoryGb) != 128 {
+		t.Errorf("budget = %v/%v vCPU, %v/%v GB", req.MinVcpus, req.MaxVcpus, req.MinMemoryGb, req.MaxMemoryGb)
 	}
 	if req.NodeLabels == nil || !maps.Equal(*req.NodeLabels, map[string]string{"tier": "gpu", "empty": ""}) {
 		t.Errorf("labels = %v", req.NodeLabels)
@@ -183,21 +187,24 @@ func TestNodePoolsScaleRangeAndWait(t *testing.T) {
 	c := h.api.addCluster("web", false)
 	h.api.addPool(c, "burst", 1, 2, 5)
 
-	// Moving the range alone leaves the count to the autoscaler.
+	// Moving the range sends it as counts and as the budget; the desired
+	// count stays where it is when it is inside the new range.
 	if _, errOut, code := h.run("nodepools", "scale", "burst", "-c", "web", "--min-nodes", "2", "--max-nodes", "8"); code != 0 {
 		t.Fatalf("range: exit %d: %s", code, errOut)
 	}
 	var req map[string]any
 	_ = json.Unmarshal(h.api.body("PUT", "/clusters/"+c.Id.String()+"/nodepools/"+mustPool(t, h, c.Id, "burst").Id.String()), &req)
-	if _, ok := req["desired_nodes"]; ok || req["min_nodes"] != 2.0 || req["max_nodes"] != 8.0 {
-		t.Errorf("range request = %v", req)
+	want := map[string]any{"min_nodes": 2.0, "desired_nodes": 2.0, "max_nodes": 8.0,
+		"min_vcpus": 4.0, "max_vcpus": 16.0, "min_memory_gb": 8.0, "max_memory_gb": 32.0}
+	if !maps.Equal(req, want) {
+		t.Errorf("range request = %v, want %v", req, want)
 	}
 
 	out, errOut, code := h.run("nodepools", "scale", "burst", "-c", "web", "--nodes", "4", "--wait")
 	if code != 0 || !strings.Contains(errOut, "node pool burst: scaling, 3/4 nodes") || !strings.Contains(errOut, "node pool burst: running, 4/4 nodes") {
 		t.Fatalf("--wait: exit %d, stderr %q", code, errOut)
 	}
-	if !strings.Contains(out, "4 running, 4 desired (min 2, max 8)") {
+	if !strings.Contains(out, "4 running, 4 desired (autoscaling, min 2, max 8)") {
 		t.Errorf("stdout = %q", out)
 	}
 
@@ -327,5 +334,120 @@ func TestNodePoolsWaitStopsOnSuspension(t *testing.T) {
 	}
 	if b := h.api.body("PUT", "/clusters/"+c.Id.String()+"/nodepools/"+mustPool(t, h, c.Id, "gpu").Id.String()); b != nil {
 		t.Errorf("scale sent an update for a suspended pool: %s", b)
+	}
+}
+
+// The CLI's range flags make a pool autoscale through the CPU/memory budget,
+// which is all the API reads; a missing bound and the start count default
+// as the help says.
+func TestNodePoolsCreateAutoscaling(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		args           []string
+		lo, des, hi    int
+		minV, maxV     int
+		minMem, maxMem int
+	}{
+		{"range", []string{"--min-nodes", "1", "--max-nodes", "3"}, 1, 1, 3, 2, 6, 4, 12},
+		{"max only", []string{"--max-nodes", "3"}, 1, 1, 3, 2, 6, 4, 12},
+		{"start above min", []string{"--nodes", "2", "--min-nodes", "1", "--max-nodes", "3"}, 1, 2, 3, 2, 6, 4, 12},
+		{"start moves into range", []string{"--min-nodes", "2", "--max-nodes", "3"}, 2, 2, 3, 4, 6, 8, 12},
+		{"scale to zero", []string{"--min-nodes", "0", "--max-nodes", "3"}, 0, 1, 3, 0, 6, 0, 12},
+		{"equal bounds are fixed", []string{"--min-nodes", "2", "--max-nodes", "2"}, 2, 2, 2, 0, 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t).signedIn()
+			c := h.api.addCluster("web", false)
+			args := slices.Concat([]string{"nodepools", "create", "auto", "-c", "web"}, poolSizeFlags, tc.args)
+			out, errOut, code := h.run(args...)
+			if code != 0 {
+				t.Fatalf("exit %d: %s", code, errOut)
+			}
+			var req client.CreateNodePoolRequest
+			if err := json.Unmarshal(h.api.body("POST", "/clusters/"+c.Id.String()+"/nodepools"), &req); err != nil {
+				t.Fatal(err)
+			}
+			if deref(req.MinNodes) != tc.lo || deref(req.DesiredNodes) != tc.des || deref(req.MaxNodes) != tc.hi {
+				t.Errorf("counts = %v/%v/%v, want %d/%d/%d", req.MinNodes, req.DesiredNodes, req.MaxNodes, tc.lo, tc.des, tc.hi)
+			}
+			if deref(req.MinVcpus) != tc.minV || deref(req.MaxVcpus) != tc.maxV || deref(req.MinMemoryGb) != tc.minMem || deref(req.MaxMemoryGb) != tc.maxMem {
+				t.Errorf("budget = %v/%v vCPU, %v/%v GB", req.MinVcpus, req.MaxVcpus, req.MinMemoryGb, req.MaxMemoryGb)
+			}
+			lo, hi, auto := poolBounds(mustPool(t, h, c.Id, "auto"))
+			if auto != (tc.lo < tc.hi) || auto && (lo != tc.lo || hi != tc.hi) {
+				t.Errorf("pool bounds = %d..%d autoscaling %v", lo, hi, auto)
+			}
+			if wantFixed := tc.lo == tc.hi; wantFixed != strings.Contains(out, "(fixed)") {
+				t.Errorf("stdout = %q", out)
+			}
+		})
+	}
+
+	h := newHarness(t).signedIn()
+	h.api.addCluster("web", false)
+	if _, errOut, code := h.run(slices.Concat([]string{"nodepools", "create", "auto", "-c", "web"}, poolSizeFlags,
+		[]string{"--min-nodes", "3", "--max-nodes", "2"})...); code == 0 || !strings.Contains(errOut, "--min-nodes 3 is above --max-nodes 2") {
+		t.Fatalf("inverted: exit %d, stderr %q", code, errOut)
+	}
+}
+
+// Scale moves a pool between fixed and autoscaling through the budget: a
+// range starts autoscaling, min == max sends explicit zeros so the stored
+// budget goes away.
+func TestNodePoolsScaleFixedAutoscalingRoundTrip(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.addPool(c, "default", 1, 1, 1)
+
+	if _, errOut, code := h.run("nodepools", "scale", "default", "-c", "web", "--max-nodes", "3"); code != 0 {
+		t.Fatalf("to autoscaling: exit %d: %s", code, errOut)
+	}
+	p := mustPool(t, h, c.Id, "default")
+	if lo, hi, auto := poolBounds(p); !auto || lo != 1 || hi != 3 || p.DesiredNodes != 1 {
+		t.Errorf("after range: %d..%d autoscaling %v, desired %d", lo, hi, auto, p.DesiredNodes)
+	}
+
+	out, errOut, code := h.run("nodepools", "scale", "default", "-c", "web", "--min-nodes", "2", "--max-nodes", "2")
+	if code != 0 {
+		t.Fatalf("to fixed: exit %d: %s", code, errOut)
+	}
+	var req map[string]any
+	_ = json.Unmarshal(h.api.body("PUT", "/clusters/"+c.Id.String()+"/nodepools/"+p.Id.String()), &req)
+	for _, k := range []string{"min_vcpus", "max_vcpus", "min_memory_gb", "max_memory_gb"} {
+		if v, ok := req[k]; !ok || v != 0.0 {
+			t.Errorf("%s = %v (sent %v), want an explicit 0", k, v, ok)
+		}
+	}
+	p = mustPool(t, h, c.Id, "default")
+	if lo, hi, auto := poolBounds(p); auto || lo != 2 || hi != 2 || p.DesiredNodes != 2 || !strings.Contains(out, "(fixed)") {
+		t.Errorf("after min == max: %d..%d autoscaling %v, desired %d, stdout %q", lo, hi, auto, p.DesiredNodes, out)
+	}
+
+	if _, errOut, code := h.run("nodepools", "scale", "default", "-c", "web", "--min-nodes", "3"); code == 0 || !strings.Contains(errOut, "the minimum 3 is above the maximum 2") {
+		t.Fatalf("inverted: exit %d, stderr %q", code, errOut)
+	}
+}
+
+// A pool with a node range but no budget (as the CLI created them before it
+// sent one) is fixed: the API runs desired_nodes, and so does the display.
+func TestPoolBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		p      client.NodePool
+		lo, hi int
+		auto   bool
+	}{
+		{"range without budget", client.NodePool{Vcpus: 2, MemoryGb: 4, MinNodes: 1, DesiredNodes: 2, MaxNodes: 3}, 2, 2, false},
+		{"equal budget", client.NodePool{Vcpus: 2, MemoryGb: 4, DesiredNodes: 2, MinVcpus: new(4), MaxVcpus: new(4), MinMemoryGb: new(8), MaxMemoryGb: new(8)}, 2, 2, false},
+		{"budget", client.NodePool{Vcpus: 2, MemoryGb: 4, DesiredNodes: 1, MinVcpus: new(2), MaxVcpus: new(6), MinMemoryGb: new(4), MaxMemoryGb: new(12)}, 1, 3, true},
+		// Not node multiples: the minimum rounds up, the maximum down, and
+		// the tighter dimension wins.
+		{"uneven budget", client.NodePool{Vcpus: 2, MemoryGb: 4, DesiredNodes: 2, MinVcpus: new(3), MaxVcpus: new(9), MinMemoryGb: new(4), MaxMemoryGb: new(14)}, 2, 3, true},
+		{"memory-only range", client.NodePool{Vcpus: 2, MemoryGb: 4, DesiredNodes: 1, MinVcpus: new(2), MaxVcpus: new(2), MinMemoryGb: new(4), MaxMemoryGb: new(8)}, 1, 1, true},
+		{"scale to zero", client.NodePool{Vcpus: 2, MemoryGb: 4, DesiredNodes: 1, MinVcpus: new(0), MaxVcpus: new(6), MinMemoryGb: new(0), MaxMemoryGb: new(12)}, 0, 3, true},
+	} {
+		if lo, hi, auto := poolBounds(tc.p); lo != tc.lo || hi != tc.hi || auto != tc.auto {
+			t.Errorf("%s: poolBounds = %d, %d, %v, want %d, %d, %v", tc.name, lo, hi, auto, tc.lo, tc.hi, tc.auto)
+		}
 	}
 }
