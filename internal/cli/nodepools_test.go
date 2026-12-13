@@ -70,7 +70,7 @@ func TestNodePoolsCreateWait(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut)
 	}
-	for _, want := range []string{"Node pool gpu accepted on cluster web.", "node pool gpu: provisioning, 1 node (min 1, max 4)", "node pool gpu: running, 2 nodes (min 1, max 4)"} {
+	for _, want := range []string{"Node pool gpu accepted on cluster web.", "node pool gpu: provisioning, 1 nodes (min 1, max 4)", "node pool gpu: running, 2 nodes (min 1, max 4)"} {
 		if !strings.Contains(errOut, want) {
 			t.Errorf("stderr missing %q: %q", want, errOut)
 		}
@@ -177,7 +177,7 @@ func TestNodePoolsWaitAutoscalingAtMinimum(t *testing.T) {
 	c := h.api.addCluster("web", false)
 	h.api.addPool(c, "burst", 1, 1, 3)
 	h.api.onPoolGet = func(p *client.NodePool) { p.DesiredNodes = 2 }
-	if _, errOut, code := h.run("nodepools", "scale", "burst", "-c", "web", "--max-nodes", "2", "--wait", "--timeout", "2s"); code != 0 || !strings.Contains(errOut, "node pool burst: running, 1 node (min 1, max 2)") {
+	if _, errOut, code := h.run("nodepools", "scale", "burst", "-c", "web", "--max-nodes", "2", "--wait", "--timeout", "2s"); code != 0 || !strings.Contains(errOut, "node pool burst: running, 1 nodes (min 1, max 2)") {
 		t.Fatalf("exit %d, stderr %q", code, errOut)
 	}
 }

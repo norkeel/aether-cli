@@ -101,11 +101,13 @@ func (a *app) printPool(p client.NodePool) error {
 }
 
 func poolFields(p client.NodePool) [][2]string {
-	// An autoscaling pool's desired_nodes is only where it started: the
-	// autoscaler moves the pool without changing it, so it is not shown.
-	nodes := fmt.Sprintf("%d running, %d desired (fixed)", p.CurrentNodes, p.DesiredNodes)
+	var nodes string
 	if lo, hi, auto := poolBounds(p); auto {
+		// desired_nodes is only where it started: the autoscaler moves the
+		// pool without changing it.
 		nodes = fmt.Sprintf("%d running (autoscaling, min %d, max %d)", p.CurrentNodes, lo, hi)
+	} else {
+		nodes = fmt.Sprintf("%d running, %d desired (fixed)", p.CurrentNodes, p.DesiredNodes)
 	}
 	pairs := [][2]string{
 		{"ID", p.Id.String()},
@@ -345,13 +347,6 @@ func hasBudget(p client.NodePool) bool {
 	return deref(p.MinVcpus) != 0 || deref(p.MaxVcpus) != 0 || deref(p.MinMemoryGb) != 0 || deref(p.MaxMemoryGb) != 0
 }
 
-func countNodes(n int) string {
-	if n == 1 {
-		return "1 node"
-	}
-	return strconv.Itoa(n) + " nodes"
-}
-
 func ceilDiv(a, b int) int { return (a + b - 1) / b }
 
 // nodeRange overlays --min-nodes/--max-nodes on the range lo..hi and returns
@@ -393,9 +388,11 @@ func (a *app) waitPool(ctx context.Context, p poolRef, timeout time.Duration) (c
 			return "", false, poolSuspendedErr(pool)
 		}
 		lo, hi, auto := poolBounds(pool)
-		status := fmt.Sprintf("%s, %d/%d nodes", pool.Status, pool.CurrentNodes, pool.DesiredNodes)
+		var status string
 		if auto {
-			status = fmt.Sprintf("%s, %s (min %d, max %d)", pool.Status, countNodes(pool.CurrentNodes), lo, hi)
+			status = fmt.Sprintf("%s, %d nodes (min %d, max %d)", pool.Status, pool.CurrentNodes, lo, hi)
+		} else {
+			status = fmt.Sprintf("%s, %d/%d nodes", pool.Status, pool.CurrentNodes, pool.DesiredNodes)
 		}
 		switch pool.Status {
 		case client.NodePoolStatusRunning:
