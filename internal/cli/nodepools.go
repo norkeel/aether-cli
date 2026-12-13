@@ -349,6 +349,14 @@ func hasBudget(p client.NodePool) bool {
 
 func ceilDiv(a, b int) int { return (a + b - 1) / b }
 
+// countNodes is n with the right noun: "1 node", "3 nodes".
+func countNodes(n int) string {
+	if n == 1 {
+		return "1 node"
+	}
+	return strconv.Itoa(n) + " nodes"
+}
+
 // nodeRange overlays --min-nodes/--max-nodes on the range lo..hi and returns
 // the new range and the desired count, which moves into the range unless
 // --nodes gave it.
@@ -390,7 +398,7 @@ func (a *app) waitPool(ctx context.Context, p poolRef, timeout time.Duration) (c
 		lo, hi, auto := poolBounds(pool)
 		var status string
 		if auto {
-			status = fmt.Sprintf("%s, %d nodes (min %d, max %d)", pool.Status, pool.CurrentNodes, lo, hi)
+			status = fmt.Sprintf("%s, %s (min %d, max %d)", pool.Status, countNodes(pool.CurrentNodes), lo, hi)
 		} else {
 			status = fmt.Sprintf("%s, %d/%d nodes", pool.Status, pool.CurrentNodes, pool.DesiredNodes)
 		}
@@ -441,6 +449,10 @@ the desired count moves into the new range.`,
 			des := p.pool.DesiredNodes
 			if f.Changed("nodes") {
 				des = nodes
+				if auto && !ranged {
+					fmt.Fprintf(a.errOut, "Node pool %s autoscales: the autoscaler sets its node count between %d and %d, and --nodes only changes the count it started at. Change the range with --min-nodes/--max-nodes.\n",
+						p.pool.Name, lo, hi)
+				}
 				// A fixed pool's range moves with the count: alone it stays
 				// fixed, next to a bound the range widens to take the count
 				// in, or the API rejects it as outside min..max.
