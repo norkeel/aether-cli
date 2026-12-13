@@ -255,7 +255,10 @@ later:  --label tier=web  --taint dedicated=gpu:NoSchedule`,
 					return err
 				}
 				body.MinNodes, body.DesiredNodes, body.MaxNodes = &lo, &des, &hi
-				body.MinVcpus, body.MaxVcpus, body.MinMemoryGb, body.MaxMemoryGb = budgetFor(vcpus, memory, lo, hi)
+				// A new pool has no budget to clear: min == max needs none.
+				if lo != hi {
+					body.MinVcpus, body.MaxVcpus, body.MinMemoryGb, body.MaxMemoryGb = budgetFor(vcpus, memory, lo, hi)
+				}
 			case f.Changed("nodes"):
 				body.DesiredNodes = &nodes
 			}
@@ -322,13 +325,21 @@ func poolBounds(p client.NodePool) (lo, hi int, autoscaling bool) {
 
 // budgetFor is the CPU/memory budget on which the API autoscales a pool of
 // this node size between lo and hi nodes, as the Bridge sends it. lo == hi
-// gives explicit zeros: no budget, a fixed pool. An update must send the
-// zeros, because an omitted field keeps the stored budget.
+// gives explicit zeros: no budget, a fixed pool. An update that clears a
+// stored budget must send the zeros, because an omitted field keeps it;
+// with no budget stored, callers leave them out (the schema wants
+// max_vcpus and max_memory_gb at 1 or more).
 func budgetFor(vcpus, memory, lo, hi int) (minV, maxV, minM, maxM *int) {
 	if lo == hi {
 		return new(0), new(0), new(0), new(0)
 	}
 	return new(lo * vcpus), new(hi * vcpus), new(lo * memory), new(hi * memory)
+}
+
+// hasBudget reports whether a pool stores a CPU/memory budget, which an
+// update must send zeros to clear.
+func hasBudget(p client.NodePool) bool {
+	return deref(p.MinVcpus) != 0 || deref(p.MaxVcpus) != 0 || deref(p.MinMemoryGb) != 0 || deref(p.MaxMemoryGb) != 0
 }
 
 func ceilDiv(a, b int) int { return (a + b - 1) / b }
@@ -344,7 +355,10 @@ func nodeRange(changed func(string) bool, lo, hi, des, minNodes, maxNodes int) (
 		hi = maxNodes
 	}
 	if lo > hi {
-		return 0, 0, 0, fmt.Errorf("the minimum %d is above the maximum %d", lo, hi)
+		if changed("min-nodes") && changed("max-nodes") {
+			return 0, 0, 0, fmt.Errorf("the minimum %d is above the maximum %d", lo, hi)
+		}
+		return 0, 0, 0, fmt.Errorf("the minimum %d is above the maximum %d (a bound not given is --nodes, or the pool's current one)", lo, hi)
 	}
 	if !changed("nodes") {
 		des = min(max(des, lo), hi)
@@ -412,13 +426,20 @@ the desired count moves into the new range.`,
 				return poolSuspendedErr(p.pool)
 			}
 			f := cmd.Flags()
+			ranged := f.Changed("min-nodes") || f.Changed("max-nodes")
 			lo, hi, auto := poolBounds(p.pool)
 			des := p.pool.DesiredNodes
 			if f.Changed("nodes") {
 				des = nodes
-				// A fixed pool stays fixed: its range moves with the count.
-				if !auto && !f.Changed("min-nodes") && !f.Changed("max-nodes") {
-					lo, hi = nodes, nodes
+				// A fixed pool's range moves with the count: alone it stays
+				// fixed, next to a bound the range widens to take the count
+				// in, or the API rejects it as outside min..max.
+				if !auto {
+					if ranged {
+						lo, hi = min(lo, nodes), max(hi, nodes)
+					} else {
+						lo, hi = nodes, nodes
+					}
 				}
 			}
 			lo, hi, des, err = nodeRange(f.Changed, lo, hi, des, minNodes, maxNodes)
@@ -427,9 +448,14 @@ the desired count moves into the new range.`,
 			}
 			// All three counts and the budget, as the Bridge sends them: the
 			// budget decides whether the pool autoscales, the counts keep the
-			// stored range in step with it.
+			// stored range in step with it. A count alone leaves an
+			// autoscaling pool's stored budget as it is (rebuilt from the
+			// node range it could round, or turn the pool fixed), and the
+			// zeros of min == max go only to clear a stored budget.
 			body := client.UpdateNodePoolRequest{MinNodes: &lo, DesiredNodes: &des, MaxNodes: &hi}
-			body.MinVcpus, body.MaxVcpus, body.MinMemoryGb, body.MaxMemoryGb = budgetFor(p.pool.Vcpus, p.pool.MemoryGb, lo, hi)
+			if (ranged || !auto) && (lo != hi || hasBudget(p.pool)) {
+				body.MinVcpus, body.MaxVcpus, body.MinMemoryGb, body.MaxMemoryGb = budgetFor(p.pool.Vcpus, p.pool.MemoryGb, lo, hi)
+			}
 			r, err := p.c.UpdateNodePoolWithResponse(ctx, p.org, p.cluster.Id, p.pool.Id, body)
 			if err := check(r, err, 200); err != nil {
 				return err

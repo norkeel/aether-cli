@@ -423,6 +423,10 @@ func (f *fakeAPI) serveCluster(w http.ResponseWriter, r *http.Request, c *client
 		if req.MaxNodes != nil {
 			hi = *req.MaxNodes
 		}
+		if lo > desired || desired > hi {
+			apiError(w, 422, "validation_error", "min_nodes <= desired_nodes <= max_nodes")
+			return
+		}
 		p := &client.NodePool{Id: uuid.New(), ClusterId: c.Id, Name: req.Name, Vcpus: req.Vcpus, MemoryGb: req.MemoryGb,
 			DiskGb: req.DiskGb, DesiredNodes: desired, MinNodes: lo, MaxNodes: hi,
 			MinVcpus: req.MinVcpus, MaxVcpus: req.MaxVcpus, MinMemoryGb: req.MinMemoryGb, MaxMemoryGb: req.MaxMemoryGb,

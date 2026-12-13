@@ -207,6 +207,14 @@ func TestNodePoolsScaleRangeAndWait(t *testing.T) {
 	if !strings.Contains(out, "4 running, 4 desired (autoscaling, min 2, max 8)") {
 		t.Errorf("stdout = %q", out)
 	}
+	// A count alone leaves the stored budget as it is.
+	req = nil
+	_ = json.Unmarshal(h.api.body("PUT", "/clusters/"+c.Id.String()+"/nodepools/"+mustPool(t, h, c.Id, "burst").Id.String()), &req)
+	for _, k := range []string{"min_vcpus", "max_vcpus", "min_memory_gb", "max_memory_gb"} {
+		if _, ok := req[k]; ok {
+			t.Errorf("--nodes alone sent %s: %v", k, req)
+		}
+	}
 
 	// The API's validation error comes through.
 	if _, errOut, code := h.run("nodepools", "scale", "burst", "-c", "web", "--nodes", "20"); code == 0 || !strings.Contains(errOut, "min_nodes <= desired_nodes <= max_nodes") {
@@ -247,6 +255,32 @@ func TestNodePoolsScaleFixedPoolWithRange(t *testing.T) {
 	}
 	if p := mustPool(t, h, c.Id, "default"); p.MinNodes != 2 || p.DesiredNodes != 3 || p.MaxNodes != 6 {
 		t.Errorf("pool = %d/%d/%d, want 2/3/6", p.MinNodes, p.DesiredNodes, p.MaxNodes)
+	}
+
+	// A count below the fixed one widens the range down to it.
+	h.api.addPool(c, "small", 2, 2, 2)
+	if _, errOut, code := h.run("nodepools", "scale", "small", "-c", "web", "--nodes", "1", "--max-nodes", "5"); code != 0 {
+		t.Fatalf("below: exit %d: %s", code, errOut)
+	}
+	if p := mustPool(t, h, c.Id, "small"); p.MinNodes != 1 || p.DesiredNodes != 1 || p.MaxNodes != 5 {
+		t.Errorf("pool = %d/%d/%d, want 1/1/5", p.MinNodes, p.DesiredNodes, p.MaxNodes)
+	}
+}
+
+// --nodes alone on a fixed pool without a budget sends no budget: the zeros
+// only clear a stored one.
+func TestNodePoolsScaleFixedSendsNoBudget(t *testing.T) {
+	h := newHarness(t).signedIn()
+	c := h.api.addCluster("web", false)
+	h.api.addPool(c, "default", 2, 2, 2)
+	if _, errOut, code := h.run("nodepools", "scale", "default", "-c", "web", "--nodes", "3"); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	var req map[string]any
+	_ = json.Unmarshal(h.api.body("PUT", "/clusters/"+c.Id.String()+"/nodepools/"+mustPool(t, h, c.Id, "default").Id.String()), &req)
+	want := map[string]any{"min_nodes": 3.0, "desired_nodes": 3.0, "max_nodes": 3.0}
+	if !maps.Equal(req, want) {
+		t.Errorf("request = %v, want %v", req, want)
 	}
 }
 
