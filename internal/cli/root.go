@@ -276,9 +276,11 @@ func (a *app) printObject(data any, pairs func() [][2]string) error {
 	return output.Fields(a.out, pairs())
 }
 
-func str(p *string) string {
+// deref is *p, or the zero value for a nil p: an omitted optional field.
+func deref[T any](p *T) T {
 	if p == nil {
-		return ""
+		var zero T
+		return zero
 	}
 	return *p
 }

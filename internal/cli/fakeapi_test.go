@@ -141,6 +141,10 @@ func (f *fakeAPI) addPool(c *client.Cluster, name string, min, desired, max int)
 	defer f.mu.Unlock()
 	p := &client.NodePool{Id: uuid.New(), ClusterId: c.Id, Name: name, Vcpus: 2, MemoryGb: 4, DiskGb: 40,
 		MinNodes: min, DesiredNodes: desired, MaxNodes: max, CurrentNodes: desired, Status: client.NodePoolStatusRunning}
+	// A range autoscales only through the budget, as the API stores it.
+	if min < max {
+		p.MinVcpus, p.MaxVcpus, p.MinMemoryGb, p.MaxMemoryGb = budgetFor(p.Vcpus, p.MemoryGb, min, max)
+	}
 	f.pools[c.Id] = append(f.pools[c.Id], p)
 	return p
 }
@@ -419,9 +423,18 @@ func (f *fakeAPI) serveCluster(w http.ResponseWriter, r *http.Request, c *client
 		if req.MaxNodes != nil {
 			hi = *req.MaxNodes
 		}
+		if lo > desired || desired > hi {
+			apiError(w, 422, "validation_error", "min_nodes <= desired_nodes <= max_nodes")
+			return
+		}
 		p := &client.NodePool{Id: uuid.New(), ClusterId: c.Id, Name: req.Name, Vcpus: req.Vcpus, MemoryGb: req.MemoryGb,
 			DiskGb: req.DiskGb, DesiredNodes: desired, MinNodes: lo, MaxNodes: hi,
+			MinVcpus: req.MinVcpus, MaxVcpus: req.MaxVcpus, MinMemoryGb: req.MinMemoryGb, MaxMemoryGb: req.MaxMemoryGb,
 			NodeLabels: req.NodeLabels, NodeTaints: req.NodeTaints, Status: client.NodePoolStatusProvisioning}
+		if msg := fakeBudgetErr(*p); msg != "" {
+			apiError(w, 422, "validation_error", msg)
+			return
+		}
 		f.pools[c.Id] = append(f.pools[c.Id], p)
 		writeJSON(w, 202, p)
 	case len(rest) >= 2 && rest[0] == "nodepools":
@@ -446,7 +459,7 @@ func (f *fakeAPI) serveCluster(w http.ResponseWriter, r *http.Request, c *client
 func (f *fakeAPI) serveMachines(w http.ResponseWriter, c *client.Cluster, p *client.NodePool) {
 	ms := make([]client.Machine, p.CurrentNodes)
 	for n := range ms {
-		ms[n] = client.Machine{Name: fmt.Sprintf("%s-%d", p.Name, n), Status: client.MachineStatusReady, K8sVersion: str(c.ObservedKubernetesVersion)}
+		ms[n] = client.Machine{Name: fmt.Sprintf("%s-%d", p.Name, n), Status: client.MachineStatusReady, K8sVersion: deref(c.ObservedKubernetesVersion)}
 	}
 	if f.onMachines != nil {
 		ms = f.onMachines(p, ms)
@@ -497,14 +510,25 @@ func (f *fakeAPI) servePool(w http.ResponseWriter, r *http.Request, c *client.Cl
 		}
 		var req client.UpdateNodePoolRequest
 		_ = json.Unmarshal(body, &req)
+		// Every field merges over the stored one, as the API's COALESCE does.
 		next := *p
 		for dst, src := range map[*int]*int{&next.DesiredNodes: req.DesiredNodes, &next.MinNodes: req.MinNodes, &next.MaxNodes: req.MaxNodes} {
 			if src != nil {
 				*dst = *src
 			}
 		}
+		for dst, src := range map[**int]*int{&next.MinVcpus: req.MinVcpus, &next.MaxVcpus: req.MaxVcpus,
+			&next.MinMemoryGb: req.MinMemoryGb, &next.MaxMemoryGb: req.MaxMemoryGb} {
+			if src != nil {
+				*dst = src
+			}
+		}
 		if next.MinNodes > next.DesiredNodes || next.DesiredNodes > next.MaxNodes {
 			apiError(w, 422, "validation_error", "min_nodes <= desired_nodes <= max_nodes")
+			return
+		}
+		if msg := fakeBudgetErr(next); msg != "" {
+			apiError(w, 422, "validation_error", msg)
 			return
 		}
 		if next.CurrentNodes != next.DesiredNodes {
@@ -515,6 +539,24 @@ func (f *fakeAPI) servePool(w http.ResponseWriter, r *http.Request, c *client.Cl
 	default:
 		apiError(w, 404, "not_found", "no route "+r.Method+" "+r.URL.Path)
 	}
+}
+
+// fakeBudgetErr is the API's budget check (model validateBudget): no budget
+// is a fixed pool; a set one fits a node at its maximum, covers one at a
+// non-zero minimum and is not inverted.
+func fakeBudgetErr(p client.NodePool) string {
+	minV, maxV, minM, maxM := deref(p.MinVcpus), deref(p.MaxVcpus), deref(p.MinMemoryGb), deref(p.MaxMemoryGb)
+	switch {
+	case minV == 0 && maxV == 0 && minM == 0 && maxM == 0:
+		return ""
+	case maxV < p.Vcpus || maxM < p.MemoryGb:
+		return "max_vcpus/max_memory_gb must fit at least one node"
+	case minV != 0 && minV < p.Vcpus || minM != 0 && minM < p.MemoryGb:
+		return "min_vcpus/min_memory_gb must cover at least one node"
+	case minV > maxV || minM > maxM:
+		return "budget minimum above maximum"
+	}
+	return ""
 }
 
 // harness runs the CLI against the fake API with a temporary settings file.

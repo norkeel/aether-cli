@@ -30,7 +30,7 @@ func (a *app) orgsCmd() *cobra.Command {
 				if a.s.OrganizationID == o.Id.String() || a.s.OrganizationID == o.Slug {
 					def = "*"
 				}
-				t.Rows = append(t.Rows, []string{o.Id.String(), o.Slug, o.Name, str(o.Plan), def})
+				t.Rows = append(t.Rows, []string{o.Id.String(), o.Slug, o.Name, deref(o.Plan), def})
 			}
 			return a.print(orgs, t)
 		},

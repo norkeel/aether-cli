@@ -67,9 +67,10 @@ func (a *app) resolvePool(ctx context.Context, clusterRef, ref string) (poolRef,
 func poolTable(ps []client.NodePool) output.Table {
 	t := output.Table{Header: []string{"ID", "NAME", "SIZE", "NODES", "MIN", "MAX", "STATUS"}}
 	for _, p := range ps {
+		lo, hi, _ := poolBounds(p)
 		t.Rows = append(t.Rows, []string{p.Id.String(), p.Name, poolSize(p),
 			fmt.Sprintf("%d/%d", p.CurrentNodes, p.DesiredNodes),
-			strconv.Itoa(p.MinNodes), strconv.Itoa(p.MaxNodes), poolStatus(p)})
+			strconv.Itoa(lo), strconv.Itoa(hi), poolStatus(p)})
 	}
 	return t
 }
@@ -97,14 +98,20 @@ func (a *app) printPool(p client.NodePool) error {
 }
 
 func poolFields(p client.NodePool) [][2]string {
+	nodes := fmt.Sprintf("%d running, %d desired", p.CurrentNodes, p.DesiredNodes)
+	if lo, hi, auto := poolBounds(p); auto {
+		nodes += fmt.Sprintf(" (autoscaling, min %d, max %d)", lo, hi)
+	} else {
+		nodes += " (fixed)"
+	}
 	pairs := [][2]string{
 		{"ID", p.Id.String()},
 		{"Name", p.Name},
 		{"Size", poolSize(p)},
-		{"Nodes", fmt.Sprintf("%d running, %d desired (min %d, max %d)", p.CurrentNodes, p.DesiredNodes, p.MinNodes, p.MaxNodes)},
+		{"Nodes", nodes},
 		{"Status", poolStatus(p)},
 	}
-	if m := str(p.StatusMessage); m != "" {
+	if m := deref(p.StatusMessage); m != "" {
 		pairs = append(pairs, [2]string{"Status message", m})
 	}
 	if p.NodeLabels != nil && len(*p.NodeLabels) > 0 {
@@ -225,8 +232,10 @@ func (a *app) poolsCreateCmd(cluster *string) *cobra.Command {
 		Short: "Add a node pool to a cluster",
 		Long: `Add a node pool. Each node gets --vcpus, --memory (GB) and --disk (GB).
 
-A fixed pool runs --nodes nodes. Give --min-nodes and --max-nodes as well
-to let the autoscaler move between them; --nodes is where it starts.
+A fixed pool runs --nodes nodes. Give --min-nodes and/or --max-nodes to
+let the autoscaler move between them (a missing bound defaults to
+--nodes); --nodes is where it starts, by default 1 moved into the range.
+--min-nodes 0 lets the pool scale down to no nodes.
 
 Labels and taints are applied when nodes join; taints cannot be changed
 later:  --label tier=web  --taint dedicated=gpu:NoSchedule`,
@@ -239,14 +248,19 @@ later:  --label tier=web  --taint dedicated=gpu:NoSchedule`,
 			}
 			body := client.CreateNodePoolRequest{Name: args[0], Vcpus: vcpus, MemoryGb: memory, DiskGb: disk}
 			f := cmd.Flags()
-			if f.Changed("nodes") {
+			switch {
+			case f.Changed("min-nodes") || f.Changed("max-nodes"):
+				lo, hi, des, err := nodeRange(f.Changed, nodes, nodes, nodes, minNodes, maxNodes)
+				if err != nil {
+					return err
+				}
+				body.MinNodes, body.DesiredNodes, body.MaxNodes = &lo, &des, &hi
+				// A new pool has no budget to clear: min == max needs none.
+				if lo != hi {
+					body.MinVcpus, body.MaxVcpus, body.MinMemoryGb, body.MaxMemoryGb = budgetFor(vcpus, memory, lo, hi)
+				}
+			case f.Changed("nodes"):
 				body.DesiredNodes = &nodes
-			}
-			if f.Changed("min-nodes") {
-				body.MinNodes = &minNodes
-			}
-			if f.Changed("max-nodes") {
-				body.MaxNodes = &maxNodes
 			}
 			if len(labels) > 0 {
 				m, err := parseLabels(labels)
@@ -292,9 +306,65 @@ later:  --label tier=web  --taint dedicated=gpu:NoSchedule`,
 	return cmd
 }
 
-// poolFixed reports whether a pool runs a fixed node count rather than an
-// autoscaling range.
-func poolFixed(p client.NodePool) bool { return p.MinNodes == p.MaxNodes }
+// poolBounds is the node range a pool runs in, derived as the API derives it
+// (model.NodePool.DeriveNodeBounds). A pool autoscales only when its CPU or
+// memory budget has a maximum above its minimum; the range then comes from
+// the budget and the node size. min_nodes/max_nodes are stored next to it but
+// drive nothing, so a pool without a budget runs desired_nodes whatever they
+// say.
+func poolBounds(p client.NodePool) (lo, hi int, autoscaling bool) {
+	minV, maxV := deref(p.MinVcpus), deref(p.MaxVcpus)
+	minM, maxM := deref(p.MinMemoryGb), deref(p.MaxMemoryGb)
+	if maxV <= minV && maxM <= minM || p.Vcpus <= 0 || p.MemoryGb <= 0 {
+		return p.DesiredNodes, p.DesiredNodes, false
+	}
+	lo = max(ceilDiv(minV, p.Vcpus), ceilDiv(minM, p.MemoryGb))
+	hi = max(lo, min(maxV/p.Vcpus, maxM/p.MemoryGb))
+	return lo, hi, true
+}
+
+// budgetFor is the CPU/memory budget on which the API autoscales a pool of
+// this node size between lo and hi nodes, as the Bridge sends it. lo == hi
+// gives explicit zeros: no budget, a fixed pool. An update that clears a
+// stored budget must send the zeros, because an omitted field keeps it;
+// with no budget stored, callers leave them out (the schema wants
+// max_vcpus and max_memory_gb at 1 or more).
+func budgetFor(vcpus, memory, lo, hi int) (minV, maxV, minM, maxM *int) {
+	if lo == hi {
+		return new(0), new(0), new(0), new(0)
+	}
+	return new(lo * vcpus), new(hi * vcpus), new(lo * memory), new(hi * memory)
+}
+
+// hasBudget reports whether a pool stores a CPU/memory budget, which an
+// update must send zeros to clear.
+func hasBudget(p client.NodePool) bool {
+	return deref(p.MinVcpus) != 0 || deref(p.MaxVcpus) != 0 || deref(p.MinMemoryGb) != 0 || deref(p.MaxMemoryGb) != 0
+}
+
+func ceilDiv(a, b int) int { return (a + b - 1) / b }
+
+// nodeRange overlays --min-nodes/--max-nodes on the range lo..hi and returns
+// the new range and the desired count, which moves into the range unless
+// --nodes gave it.
+func nodeRange(changed func(string) bool, lo, hi, des, minNodes, maxNodes int) (int, int, int, error) {
+	if changed("min-nodes") {
+		lo = minNodes
+	}
+	if changed("max-nodes") {
+		hi = maxNodes
+	}
+	if lo > hi {
+		if changed("min-nodes") && changed("max-nodes") {
+			return 0, 0, 0, fmt.Errorf("the minimum %d is above the maximum %d", lo, hi)
+		}
+		return 0, 0, 0, fmt.Errorf("the minimum %d is above the maximum %d (a bound not given is --nodes, or the pool's current one)", lo, hi)
+	}
+	if !changed("nodes") {
+		des = min(max(des, lo), hi)
+	}
+	return lo, hi, des, nil
+}
 
 // waitPool polls until the pool has settled: running, at its desired count
 // when fixed (the reads right after a scale still say running with the old
@@ -315,12 +385,13 @@ func (a *app) waitPool(ctx context.Context, p poolRef, timeout time.Duration) (c
 		status := fmt.Sprintf("%s, %d/%d nodes", pool.Status, pool.CurrentNodes, pool.DesiredNodes)
 		switch pool.Status {
 		case client.NodePoolStatusRunning:
-			if poolFixed(pool) {
-				return status, pool.CurrentNodes == pool.DesiredNodes, nil
+			lo, _, auto := poolBounds(pool)
+			if auto {
+				return status, pool.CurrentNodes >= lo, nil
 			}
-			return status, pool.CurrentNodes >= pool.MinNodes, nil
+			return status, pool.CurrentNodes == pool.DesiredNodes, nil
 		case client.NodePoolStatusDegraded:
-			if m := str(pool.StatusMessage); m != "" {
+			if m := deref(pool.StatusMessage); m != "" {
 				status += ": " + m
 			}
 		case client.NodePoolStatusDeleting:
@@ -340,8 +411,10 @@ func (a *app) poolsScaleCmd(cluster *string) *cobra.Command {
 		Use:   "scale <pool>",
 		Short: "Change a node pool's node count or autoscaling range",
 		Long: `Change how many nodes a pool runs. --nodes alone on a fixed pool resizes
-it (the range follows); with --min-nodes/--max-nodes the autoscaler
-range changes. The result must satisfy min <= nodes <= max.`,
+it. --min-nodes/--max-nodes set the autoscaling range: a fixed pool given a
+range starts autoscaling, and a range with min equal to max makes the pool
+fixed again. The result must satisfy min <= nodes <= max; without --nodes
+the desired count moves into the new range.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -353,21 +426,35 @@ range changes. The result must satisfy min <= nodes <= max.`,
 				return poolSuspendedErr(p.pool)
 			}
 			f := cmd.Flags()
-			var body client.UpdateNodePoolRequest
-			fixed := poolFixed(p.pool)
+			ranged := f.Changed("min-nodes") || f.Changed("max-nodes")
+			lo, hi, auto := poolBounds(p.pool)
+			des := p.pool.DesiredNodes
 			if f.Changed("nodes") {
-				body.DesiredNodes = &nodes
-				// A fixed pool stays fixed: move its range with it, or the
-				// API rejects the count as outside min..max.
-				if fixed && !f.Changed("min-nodes") && !f.Changed("max-nodes") {
-					body.MinNodes, body.MaxNodes = &nodes, &nodes
+				des = nodes
+				// A fixed pool's range moves with the count: alone it stays
+				// fixed, next to a bound the range widens to take the count
+				// in, or the API rejects it as outside min..max.
+				if !auto {
+					if ranged {
+						lo, hi = min(lo, nodes), max(hi, nodes)
+					} else {
+						lo, hi = nodes, nodes
+					}
 				}
 			}
-			if f.Changed("min-nodes") {
-				body.MinNodes = &minNodes
+			lo, hi, des, err = nodeRange(f.Changed, lo, hi, des, minNodes, maxNodes)
+			if err != nil {
+				return err
 			}
-			if f.Changed("max-nodes") {
-				body.MaxNodes = &maxNodes
+			// All three counts and the budget, as the Bridge sends them: the
+			// budget decides whether the pool autoscales, the counts keep the
+			// stored range in step with it. A count alone leaves an
+			// autoscaling pool's stored budget as it is (rebuilt from the
+			// node range it could round, or turn the pool fixed), and the
+			// zeros of min == max go only to clear a stored budget.
+			body := client.UpdateNodePoolRequest{MinNodes: &lo, DesiredNodes: &des, MaxNodes: &hi}
+			if (ranged || !auto) && (lo != hi || hasBudget(p.pool)) {
+				body.MinVcpus, body.MaxVcpus, body.MinMemoryGb, body.MaxMemoryGb = budgetFor(p.pool.Vcpus, p.pool.MemoryGb, lo, hi)
 			}
 			r, err := p.c.UpdateNodePoolWithResponse(ctx, p.org, p.cluster.Id, p.pool.Id, body)
 			if err := check(r, err, 200); err != nil {
@@ -422,7 +509,7 @@ func (a *app) poolsDeleteCmd(cluster *string) *cobra.Command {
 				if err := check(r, err, 200); err != nil {
 					return "", "", err
 				}
-				return string(r.JSON200.Status), str(r.JSON200.StatusMessage), nil
+				return string(r.JSON200.Status), deref(r.JSON200.StatusMessage), nil
 			})
 		},
 	}

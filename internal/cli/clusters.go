@@ -25,7 +25,7 @@ func (a *app) clustersCmd() *cobra.Command {
 func clusterTable(cs []client.Cluster) output.Table {
 	t := output.Table{Header: []string{"ID", "NAME", "REGION", "VERSION", "STATUS", "ENDPOINT", "PLAN"}}
 	for _, c := range cs {
-		plan := str(c.PlanSlug)
+		plan := deref(c.PlanSlug)
 		if plan == "" {
 			plan = "custom"
 		}
@@ -46,7 +46,7 @@ func (a *app) printCluster(c client.Cluster) error {
 }
 
 func clusterFields(c client.Cluster) [][2]string {
-	plan := str(c.PlanSlug)
+	plan := deref(c.PlanSlug)
 	if plan == "" {
 		plan = "custom (billed per resource)"
 	}
@@ -57,12 +57,12 @@ func clusterFields(c client.Cluster) [][2]string {
 		{"Version", c.K8sVersion},
 		{"Status", string(c.Status)},
 	}
-	if m := str(c.StatusMessage); m != "" {
+	if m := deref(c.StatusMessage); m != "" {
 		pairs = append(pairs, [2]string{"Status message", m})
 	}
 	pairs = append(pairs,
 		[2]string{"API endpoint", endpointKind(c)},
-		[2]string{"Server", str(c.Endpoint)},
+		[2]string{"Server", deref(c.Endpoint)},
 		[2]string{"Plan", plan},
 		[2]string{"Created", c.CreatedAt.Format(time.RFC3339)},
 	)
@@ -178,7 +178,7 @@ func (a *app) waitCluster(ctx context.Context, t target, timeout time.Duration, 
 	// A patch upgrade asked for as a bare minor ("--to 1.33" on 1.33.2)
 	// already matches the version the cluster runs before the upgrade starts:
 	// there the target only counts once the cluster has visibly moved.
-	before := str(cl.ObservedKubernetesVersion)
+	before := deref(cl.ObservedKubernetesVersion)
 	sawChange := false
 	err := a.poll(ctx, "cluster "+cl.Name, timeout, func(ctx context.Context) (string, bool, error) {
 		r, err := t.c.GetClusterWithResponse(ctx, t.org, cl.Id)
@@ -188,12 +188,12 @@ func (a *app) waitCluster(ctx context.Context, t target, timeout time.Duration, 
 		cl = *r.JSON200
 		switch cl.Status {
 		case client.ClusterStatusRunning:
-			observed := str(cl.ObservedKubernetesVersion)
+			observed := deref(cl.ObservedKubernetesVersion)
 			reached := versionReached(observed, wantVersion) && (sawChange || observed != before)
 			done := wantVersion == "" || reached || (cl.ObservedKubernetesVersion == nil && sawChange)
 			return string(cl.Status), done, nil
 		case client.ClusterStatusFailed, client.ClusterStatusDegraded, client.ClusterStatusDeleting:
-			return "", false, fmt.Errorf("cluster %s is %s: %s", cl.Name, cl.Status, str(cl.StatusMessage))
+			return "", false, fmt.Errorf("cluster %s is %s: %s", cl.Name, cl.Status, deref(cl.StatusMessage))
 		}
 		sawChange = true
 		return string(cl.Status), false, nil
@@ -228,7 +228,7 @@ after the control plane.`,
 				cl = *r.JSON202.Cluster
 			}
 			fmt.Fprintf(a.errOut, "Upgrade of %s to %s accepted.\n", cl.Name, to)
-			if e := str(r.JSON202.WorkersError); e != "" {
+			if e := deref(r.JSON202.WorkersError); e != "" {
 				fmt.Fprintf(a.errOut, "Warning: some node pools were not updated yet: %s\n", e)
 			}
 			if wait.on {
@@ -294,7 +294,7 @@ script pass --yes.`,
 				if err := check(r, err, 200); err != nil {
 					return "", "", err
 				}
-				return string(r.JSON200.Status), str(r.JSON200.StatusMessage), nil
+				return string(r.JSON200.Status), deref(r.JSON200.StatusMessage), nil
 			})
 		},
 	}
@@ -312,7 +312,7 @@ script pass --yes.`,
 func (a *app) waitNodes(ctx context.Context, t target, timeout time.Duration, to string) error {
 	// The control plane's exact version, so a patch asked for as a bare
 	// minor is not taken as done while the nodes run the old patch.
-	want := cmp.Or(strings.TrimPrefix(str(t.cluster.ObservedKubernetesVersion), "v"), to)
+	want := cmp.Or(strings.TrimPrefix(deref(t.cluster.ObservedKubernetesVersion), "v"), to)
 	return a.poll(ctx, "nodes of "+t.cluster.Name, timeout, func(ctx context.Context) (string, bool, error) {
 		cr, err := t.c.GetClusterWithResponse(ctx, t.org, t.cluster.Id)
 		if err := check(cr, err, 200); err != nil {
@@ -322,7 +322,7 @@ func (a *app) waitNodes(ctx context.Context, t target, timeout time.Duration, to
 		// would count as 0/0 nodes done.
 		switch cl := cr.JSON200; cl.Status {
 		case client.ClusterStatusFailed, client.ClusterStatusDeleting:
-			return "", false, fmt.Errorf("cluster %s is %s: %s", cl.Name, cl.Status, str(cl.StatusMessage))
+			return "", false, fmt.Errorf("cluster %s is %s: %s", cl.Name, cl.Status, deref(cl.StatusMessage))
 		}
 		pools, err := a.listPools(ctx, t)
 		if err != nil {
