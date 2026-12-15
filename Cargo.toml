@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
-dirs = "6"
+dirs = "7"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "http2", "query"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 rustls-platform-verifier = "0.7"
@@ -30,7 +30,7 @@ tempfile = "3"
 rustix = { version = "1", features = ["termios", "stdio"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation"] }
+windows-sys = { version = "0.101", features = ["Win32_System_Console", "Win32_Foundation"] }
 
 [dev-dependencies]
 axum = "0.8"
