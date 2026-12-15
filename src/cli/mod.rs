@@ -68,7 +68,6 @@ pub struct Io {
 impl Io {
     /// The process's own standard streams and environment.
     pub fn process(cancel: CancellationToken) -> Io {
-        use std::io::IsTerminal;
         Io {
             stdin: Arc::new(Mutex::new(Box::new(std::io::BufReader::new(
                 std::io::stdin(),
@@ -76,7 +75,7 @@ impl Io {
             out: Box::new(std::io::stdout()),
             err: Box::new(std::io::stderr()),
             getenv: Box::new(|k| std::env::var(k).unwrap_or_default()),
-            is_terminal: Box::new(|| std::io::stdin().is_terminal()),
+            is_terminal: Box::new(term::stdin_is_terminal),
             read_secret: Box::new(|c| Box::pin(term::read_secret(c))),
             poll_interval: Duration::from_secs(5),
             cancel,

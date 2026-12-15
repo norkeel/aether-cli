@@ -5,6 +5,27 @@ use tokio_util::sync::CancellationToken;
 use crate::err;
 use crate::error::{Error, Result};
 
+/// Whether standard input is a terminal the prompts can use. On Windows that
+/// means a console: std's `is_terminal` also counts an msys/Cygwin pty (Git
+/// Bash's mintty), whose echo a native program cannot turn off, so the token
+/// prompt would fail there. Such a pty is read as plain input instead, as the
+/// Go CLI read it.
+pub fn stdin_is_terminal() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE};
+        let mut mode = 0u32;
+        // SAFETY: plain Win32 calls on the process's own standard input
+        // handle, with a valid pointer to a local for the mode.
+        unsafe { GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mut mode) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::IsTerminal;
+        std::io::stdin().is_terminal()
+    }
+}
+
 /// Reads a line from the terminal without echoing it. Ctrl-C cancels
 /// `cancel` rather than killing the process, so the prompt gives up on it,
 /// and the terminal's echo is put back either way.
