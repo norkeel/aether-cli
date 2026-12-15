@@ -22,8 +22,12 @@ open one downloaded with a browser, remove the quarantine flag once:
 `xattr -d com.apple.quarantine /usr/local/bin/norkeel`. (A download made with
 `curl` is not quarantined.)
 
-To build from source: `go install github.com/norkeel/aether-cli@latest`
-installs the binary as `aether-cli`; rename it to `norkeel`.
+Archives are built for Linux (static, any distribution), macOS and Windows, on
+amd64 and arm64.
+
+To build from source with Rust 1.88 or later:
+`cargo install --locked --git https://github.com/norkeel/aether-cli` installs
+`norkeel` into `~/.cargo/bin`.
 
 ## Sign in
 
@@ -85,18 +89,25 @@ endpoint: with `--endpoint` or `NORKEEL_ENDPOINT` set to another one, sign in
 again or set `NORKEEL_API_TOKEN`.
 
 The token is only ever sent over https (plain http is accepted for
-`localhost` only, for a local API).
+`localhost` only, for a local API). TLS offers the hybrid post-quantum key
+exchange X25519MLKEM768 first, and checks the server's certificate against the
+operating system's trust store.
 
 ## Develop
 
+The CLI is written in Rust (edition 2024, Rust 1.88 or later).
+
 ```sh
-go generate ./...        # regenerate internal/client from api/openapi.yaml
-go vet ./... && gofmt -l .
-go test ./... -race
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
 ```
 
-`api/openapi.yaml` is vendored from `norkeel/aether-api` at the commit in
-`OPENAPI_REF`; `scripts/fetch-openapi.sh <sha>` moves it.
+The tests run every command against an in-memory fake of the API
+(`tests/cli/`), and `tests/spec.rs` checks the field names in `src/models.rs`
+against `api/openapi.yaml`, which is vendored from `norkeel/aether-api` at the
+commit in `OPENAPI_REF`; `scripts/fetch-openapi.sh <sha>` moves it.
 
-Releases: push a `vX.Y.Z` tag; the Release workflow builds the archives with
-GoReleaser and publishes them on the GitHub release.
+Releases: push a `vX.Y.Z` tag; the Release workflow builds the archives on
+native runners for each system and publishes them, with
+`norkeel_<version>_SHA256SUMS`, on the GitHub release.

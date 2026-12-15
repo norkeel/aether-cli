@@ -1,0 +1,5 @@
+# Link the C runtime statically on Windows, so norkeel.exe runs without the
+# Visual C++ redistributable installed. (The Linux release builds are static
+# musl binaries; macOS links only system libraries.)
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
