@@ -1,0 +1,43 @@
+[package]
+name = "norkeel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "The Norkeel command-line tool: clusters, node pools, authorized networks and kubeconfigs"
+repository = "https://github.com/norkeel/aether-cli"
+publish = false
+
+[[bin]]
+name = "norkeel"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
+dirs = "6"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "http2", "query"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+rustls-platform-verifier = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_norway = "0.9"
+tokio = { version = "1", features = ["rt", "macros", "signal", "time", "sync"] }
+tokio-util = "0.7"
+url = "2"
+uuid = { version = "1", features = ["serde", "v4"] }
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["termios", "stdio"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation"] }
+
+[dev-dependencies]
+axum = "0.8"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
