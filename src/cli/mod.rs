@@ -29,7 +29,7 @@ use crate::duration::GoDuration;
 use crate::err;
 use crate::error::{Error, Result};
 use crate::models::Organization;
-use crate::output::{self, Table};
+use crate::output::{self, Format, Table};
 
 pub use self::auth::mask_token;
 pub use self::clusters::version_reached;
@@ -118,8 +118,8 @@ struct Cli {
     )]
     org: String,
     /// output format: table, json or yaml
-    #[arg(short = 'o', long, global = true, default_value = "table", value_parser = output::FORMATS.to_vec())]
-    output: String,
+    #[arg(short = 'o', long, global = true, value_enum, default_value_t = Format::Table)]
+    output: Format,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -173,18 +173,17 @@ pub(crate) struct WaitArgs {
 }
 
 impl WaitArgs {
-    /// The wait's timeout. One that is not positive is refused before the
-    /// command sends anything: the wait would give up at once, after the
-    /// change had already been requested.
-    fn check(&self) -> Result<()> {
-        if self.wait && self.timeout.to_std().is_none() {
-            return Err(err!("--timeout must be positive, got {}", self.timeout));
+    /// How long to wait, or None without --wait. A timeout that is not
+    /// positive is refused before the command sends anything: the wait would
+    /// give up at once, after the change had already been requested.
+    fn timeout(&self) -> Result<Option<Duration>> {
+        if !self.wait {
+            return Ok(None);
         }
-        Ok(())
-    }
-
-    fn timeout(&self) -> Duration {
-        self.timeout.to_std().unwrap_or_default()
+        match self.timeout.to_std() {
+            Some(t) => Ok(Some(t)),
+            None => Err(err!("--timeout must be positive, got {}", self.timeout)),
+        }
     }
 }
 
@@ -250,7 +249,7 @@ pub(crate) struct AppIo {
 pub(crate) struct App {
     io: AppIo,
     flag_org: String,
-    output: String,
+    output: Format,
     cfg_path: PathBuf,
     file: config::File,
     s: Settings,
@@ -275,7 +274,7 @@ impl App {
                 cancel: io.cancel,
             },
             flag_org: cli.org.clone(),
-            output: cli.output.clone(),
+            output: cli.output,
             cfg_path,
             file,
             s,
@@ -299,7 +298,12 @@ impl App {
 
     /// Writes to standard output.
     fn out(&self, s: impl std::fmt::Display) -> Result<()> {
-        write!(self.io.out.borrow_mut(), "{s}").map_err(|e| err!("cannot write the output: {e}"))
+        self.write_out(|w| write!(w, "{s}"))
+    }
+
+    /// Runs `f` on standard output, reporting a failed write.
+    fn write_out(&self, f: impl FnOnce(&mut dyn Write) -> std::io::Result<()>) -> Result<()> {
+        f(&mut **self.io.out.borrow_mut()).map_err(|e| err!("cannot write the output: {e}"))
     }
 
     /// Writes a line to standard error; a failure to is ignored, as there is
@@ -324,13 +328,18 @@ impl App {
         if let Some(c) = self.api.get() {
             return Ok(c);
         }
-        let c = Client::new(
+        let c = self.new_client(&self.s.token)?;
+        Ok(self.api.get_or_init(|| c))
+    }
+
+    /// A client for the resolved endpoint that sends `token`.
+    fn new_client(&self, token: &str) -> Result<Client> {
+        Client::new(
             &self.s.endpoint,
-            &self.s.token,
+            token,
             &format!("norkeel-cli/{VERSION}"),
             self.io.cancel.clone(),
-        )?;
-        Ok(self.api.get_or_init(|| c))
+        )
     }
 
     /// The API client for calls that need a token.
@@ -388,14 +397,17 @@ impl App {
     }
 
     async fn list_orgs(&self) -> Result<Vec<Obj<Organization>>> {
-        let c = self.client()?;
+        self.list_orgs_with(self.client()?).await
+    }
+
+    /// The organizations the token of `c` sees.
+    async fn list_orgs_with(&self, c: &Client) -> Result<Vec<Obj<Organization>>> {
         Obj::all(c.list("/api/v1/organizations", &[]).await?)
     }
 
     /// Prints a list: the table, or the API's objects as JSON or YAML.
     fn print(&self, data: &Value, t: &Table) -> Result<()> {
-        output::print(&mut **self.io.out.borrow_mut(), &self.output, data, t)
-            .map_err(|e| err!("cannot write the output: {e}"))
+        self.write_out(|w| output::print(w, self.output, data, t))
     }
 
     /// Prints one object: as JSON or YAML, or the label/value pairs for the
@@ -405,11 +417,10 @@ impl App {
         data: &Value,
         pairs: impl FnOnce() -> Vec<(String, String)>,
     ) -> Result<()> {
-        if self.output != "table" {
+        if self.output != Format::Table {
             return self.print(data, &Table::default());
         }
-        output::fields(&mut **self.io.out.borrow_mut(), &pairs())
-            .map_err(|e| err!("cannot write the output: {e}"))
+        self.write_out(|w| output::fields(w, &pairs()))
     }
 
     /// Calls `step` every poll interval until it reports done, returns an

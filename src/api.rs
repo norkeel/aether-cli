@@ -74,7 +74,7 @@ fn is_loopback(h: &url::Host<&str>) -> bool {
 }
 
 /// `u` with any password replaced, for messages.
-pub fn redacted(u: &Url) -> String {
+fn redacted(u: &Url) -> String {
     let mut u = u.clone();
     if u.password().is_some() {
         let _ = u.set_password(Some("xxxxx"));
@@ -297,15 +297,7 @@ impl Client {
                 q.push(("cursor", c.clone()));
             }
             let mut page = self.get(path, &q).await?;
-            match page.get_mut("items").map(Value::take) {
-                Some(Value::Array(items)) => all.extend(items),
-                Some(Value::Null) | None => {}
-                Some(_) => {
-                    return Err(err!(
-                        "the API answered a list for {path} whose items are not a list"
-                    ));
-                }
-            }
+            all.extend(take_items(&mut page, path)?);
             match page.get("next_cursor") {
                 None | Some(Value::Null) => return Ok(all),
                 Some(Value::String(s)) if s.is_empty() => return Ok(all),
@@ -324,6 +316,18 @@ impl Client {
                 }
             }
         }
+    }
+}
+
+/// Takes the `items` of a list answer for `path`: missing or null is an
+/// empty list.
+pub fn take_items(page: &mut Value, path: &str) -> Result<Vec<Value>> {
+    match page.get_mut("items").map(Value::take) {
+        Some(Value::Array(items)) => Ok(items),
+        Some(Value::Null) | None => Ok(Vec::new()),
+        Some(_) => Err(err!(
+            "the API answered a list for {path} whose items are not a list"
+        )),
     }
 }
 

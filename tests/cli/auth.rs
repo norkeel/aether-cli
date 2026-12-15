@@ -4,10 +4,6 @@ use serde_json::Value;
 
 use crate::fake::*;
 
-fn saved(h: &Harness) -> norkeel::config::File {
-    norkeel::config::load(&h.config_path()).unwrap()
-}
-
 async fn login(h: &mut Harness, extra: &[&str]) -> Run {
     h.stdin = format!("{TEST_TOKEN}\n");
     let mut a = vec!["auth", "login", "--with-token"];
@@ -22,7 +18,7 @@ async fn auth_login_prompts_on_terminal() {
     let r = h.run(&["auth", "login"]).await.ok();
     assert!(r.err.contains("API token (from the Bridge"), "{:?}", r.err);
     assert_eq!(
-        saved(&h).token,
+        h.saved().token,
         TEST_TOKEN,
         "token not saved from the prompt"
     );
@@ -65,7 +61,7 @@ async fn auth_login_several_orgs() {
         "{:?}",
         r.out
     );
-    let f = saved(&h);
+    let f = h.saved();
     assert!(
         f.organization_id.is_empty() && f.endpoint == h.api.url,
         "saved {f:?}, want no organization and the endpoint"
@@ -75,10 +71,10 @@ async fn auth_login_several_orgs() {
     // Signing in again on the same endpoint keeps the chosen organization.
     let r = login(&mut h, &[]).await.ok();
     assert!(!r.out.contains("Pick one"), "{:?}", r.out);
-    assert_eq!(saved(&h).organization_id, other["id"].as_str().unwrap());
+    assert_eq!(h.saved().organization_id, other["id"].as_str().unwrap());
 
     login(&mut h, &["--org", "acme"]).await.ok();
-    assert_eq!(saved(&h).organization_id, h.api.org_id().to_string());
+    assert_eq!(h.saved().organization_id, h.api.org_id().to_string());
     login(&mut h, &["--org", "nope"])
         .await
         .fails_with(r#"no organization "nope""#);
@@ -111,7 +107,7 @@ async fn auth_logout() {
     assert!(
         r.out
             .contains(&format!("the saved token is for {saved_for}"))
-            && !saved(&h).token.is_empty(),
+            && !h.saved().token.is_empty(),
         "{:?}",
         r.out
     );
@@ -123,7 +119,7 @@ async fn auth_logout() {
         "{:?}",
         r.out
     );
-    let f = saved(&h);
+    let f = h.saved();
     assert!(
         f.token.is_empty()
             && f.endpoint == saved_for

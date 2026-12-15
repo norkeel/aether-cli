@@ -16,7 +16,7 @@ async fn auth_login_saves_token_and_only_org() {
         "stdout = {:?}",
         r.out
     );
-    let f = norkeel::config::load(&h.config_path()).unwrap();
+    let f = h.saved();
     assert_eq!(f.token, TEST_TOKEN);
     assert_eq!(f.organization_id, h.api.org_id().to_string());
     require_private(&h.config_path());

@@ -142,13 +142,6 @@ pub struct ClusterNetwork {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct List<T> {
-    pub items: Vec<T>,
-    #[serde(default)]
-    pub next_cursor: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UpgradeResponse {
     #[serde(default)]
     pub cluster: Option<serde_json::Value>,

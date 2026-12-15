@@ -4,10 +4,6 @@ use serde_json::Value;
 
 use crate::fake::*;
 
-fn saved(h: &Harness) -> norkeel::config::File {
-    norkeel::config::load(&h.config_path()).unwrap()
-}
-
 #[tokio::test]
 async fn orgs_list_marks_default() {
     let mut h = Harness::new().await.signed_in();
@@ -40,7 +36,7 @@ async fn orgs_use() {
         "{:?}",
         r.out
     );
-    let f = saved(&h);
+    let f = h.saved();
     assert!(
         f.organization_id == id && f.endpoint == h.api.url && f.token.is_empty(),
         "saved {f:?}"
@@ -66,7 +62,7 @@ async fn orgs_use_refuses_other_endpoints_token() {
     h.run(&["orgs", "use", "acme"])
         .await
         .fails_with("the saved token is for https://api.example");
-    assert_eq!(saved(&h), prod, "settings file changed");
+    assert_eq!(h.saved(), prod, "settings file changed");
 }
 
 #[tokio::test]

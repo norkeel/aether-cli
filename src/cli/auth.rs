@@ -4,7 +4,7 @@ use clap::Subcommand;
 use serde_json::{Map, Value};
 
 use super::{App, find_org};
-use crate::config::{self, DEFAULT_ENDPOINT, ENV_TOKEN};
+use crate::config::{self, ENV_TOKEN};
 use crate::err;
 use crate::error::{Error, Result};
 use crate::models::Organization;
@@ -54,19 +54,11 @@ impl App {
         let token = self.read_token(with_token).await?;
         let endpoint = &self.s.endpoint;
         // The token is checked against the endpoint it is saved with.
-        let c = crate::api::Client::new(
-            endpoint,
-            &token,
-            &format!("norkeel-cli/{}", super::VERSION),
-            self.io.cancel.clone(),
-        )?;
-        let orgs =
-            super::Obj::<Organization>::all(c.list("/api/v1/organizations", &[]).await.map_err(
-                |e| match e {
-                    Error::Interrupted => e,
-                    e => err!("the token was not accepted by {endpoint}: {e}"),
-                },
-            )?)?;
+        let c = self.new_client(&token)?;
+        let orgs = self.list_orgs_with(&c).await.map_err(|e| match e {
+            Error::Interrupted => e,
+            e => err!("the token was not accepted by {endpoint}: {e}"),
+        })?;
         // The token is saved with the endpoint it was checked against, and is
         // only used for that endpoint.
         let mut f = config::File {
@@ -78,7 +70,7 @@ impl App {
             f.organization_id = find_org(&orgs, &self.flag_org)?.v.id.to_string();
         } else if orgs.len() == 1 {
             f.organization_id = orgs[0].v.id.to_string();
-        } else if config::same_endpoint(or_default(&self.file.endpoint), endpoint) {
+        } else if config::same_endpoint(config::saved_endpoint(&self.file), endpoint) {
             // Keep the saved default only if the new token sees it.
             if find_org(&orgs, &self.file.organization_id).is_ok() {
                 f.organization_id = self.file.organization_id.clone();
@@ -205,7 +197,7 @@ impl App {
         // endpoint, the token and the organization asked for are the first
         // things to check then. The lookup's error is the one to report; a
         // print error only matters when there is none.
-        let printed = self.print_object(&Value::Object(st.clone()), pairs);
+        let printed = self.print_object(&Value::Object(st), pairs);
         if s.token.is_empty() {
             printed?;
             if !s.saved_endpoint.is_empty() {
@@ -227,14 +219,6 @@ impl App {
     async fn current_org(&self) -> Result<super::Obj<Organization>> {
         let (c, org) = self.scope().await?;
         super::Obj::new(c.get(&org, &[]).await?)
-    }
-}
-
-fn or_default(endpoint: &str) -> &str {
-    if endpoint.is_empty() {
-        DEFAULT_ENDPOINT
-    } else {
-        endpoint
     }
 }
 

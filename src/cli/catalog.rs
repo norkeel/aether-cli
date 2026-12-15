@@ -1,12 +1,11 @@
 //! norkeel orgs, regions and versions, and finding a cluster by name or id.
 
 use clap::Subcommand;
-use serde_json::Value;
 use uuid::Uuid;
 
 use super::{App, Obj, find_org, raw_list};
 use crate::api::Client;
-use crate::config::{self, DEFAULT_ENDPOINT};
+use crate::config;
 use crate::err;
 use crate::error::Result;
 use crate::models::{Cluster, K8sVersionInfo, Region};
@@ -63,11 +62,7 @@ impl App {
                 // with another endpoint's saved token.
                 let mut f = self.file.clone();
                 let ep = &self.s.endpoint;
-                let saved = if f.endpoint.is_empty() {
-                    DEFAULT_ENDPOINT.to_string()
-                } else {
-                    f.endpoint.clone()
-                };
+                let saved = config::saved_endpoint(&f).to_string();
                 if !config::same_endpoint(&saved, ep) {
                     if !f.token.is_empty() {
                         return Err(err!(
@@ -89,13 +84,7 @@ impl App {
     /// The items of a public catalog list: no token needed.
     async fn catalog<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<Vec<Obj<T>>> {
         let mut v = self.api_client()?.get(path, &[]).await?;
-        match v.get_mut("items").map(Value::take) {
-            Some(Value::Array(items)) => Obj::all(items),
-            Some(Value::Null) | None => Ok(Vec::new()),
-            Some(_) => Err(err!(
-                "the API answered a list for {path} whose items are not a list"
-            )),
-        }
+        Obj::all(crate::api::take_items(&mut v, path)?)
     }
 
     pub(super) async fn regions(&self) -> Result<()> {

@@ -897,6 +897,11 @@ impl Harness {
         self.env["NORKEEL_CONFIG"].clone().into()
     }
 
+    /// The settings file as the CLI left it.
+    pub fn saved(&self) -> norkeel::config::File {
+        norkeel::config::load(&self.config_path()).unwrap()
+    }
+
     pub async fn run(&self, args: &[&str]) -> Run {
         let mut args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         // A --wait that a regression keeps from finishing must fail the test

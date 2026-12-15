@@ -35,10 +35,6 @@ impl Prefix {
         }
     }
 
-    pub fn bits(&self) -> u8 {
-        self.bits
-    }
-
     pub fn bit_len(&self) -> u8 {
         if self.v6 { 128 } else { 32 }
     }
@@ -47,11 +43,21 @@ impl Prefix {
         !self.v6
     }
 
-    pub fn addr(&self) -> IpAddr {
+    fn addr(&self) -> IpAddr {
         if self.v6 {
             IpAddr::V6(Ipv6Addr::from(self.addr))
         } else {
             IpAddr::V4(Ipv4Addr::from(self.addr as u32))
+        }
+    }
+
+    /// The IPv4 prefix of length `bits` in the low 32 bits of an IPv6
+    /// address (an IPv4-mapped or IPv4-compatible one).
+    fn low_v4(&self, bits: u8) -> Prefix {
+        Prefix {
+            v6: false,
+            addr: self.addr & u32::MAX as u128,
+            bits,
         }
     }
 
@@ -238,12 +244,7 @@ fn matches_no_client(p: &Prefix) -> bool {
 /// masked, and whether it was one. Anything else comes back masked.
 pub fn unmap_prefix(p: Prefix) -> (Prefix, bool) {
     if p.is4in6() && p.bits > 96 {
-        let v4 = Prefix {
-            v6: false,
-            addr: p.addr & u32::MAX as u128,
-            bits: p.bits - 96,
-        };
-        return (v4.masked(), true);
+        return (p.low_v4(p.bits - 96).masked(), true);
     }
     (p.masked(), false)
 }
@@ -279,11 +280,7 @@ pub fn parse_cidr(s: &str) -> Result<String, String> {
             p.bits,
             p.masked()
         );
-        let v4 = Prefix {
-            v6: false,
-            addr: p.addr & u32::MAX as u128,
-            bits: 32,
-        };
+        let v4 = p.low_v4(32);
         // Suggest the network the IPv4 length names, or the bare address for
         // a longer one.
         if p.bits > 32 {
@@ -308,11 +305,7 @@ pub fn parse_cidr(s: &str) -> Result<String, String> {
             "lies in ::/96, the IPv4-compatible range"
         };
         let msg = format!("{typed:?} {what}, which matches no client; give the IPv4 form instead");
-        let example = Prefix {
-            v6: false,
-            addr: p.addr & u32::MAX as u128,
-            bits: p.bits - 96,
-        };
+        let example = p.low_v4(p.bits - 96);
         return Err(refusal(msg, example, example.to_string()));
     }
     if p.is_unspecified() && p.is_single_ip() {

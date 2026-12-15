@@ -78,10 +78,7 @@ impl App {
             ));
         }
         let Some(file) = a.file.filter(|f| !f.as_os_str().is_empty()) else {
-            let mut out = self.io.out.borrow_mut();
-            return out
-                .write_all(&r.body)
-                .map_err(|e| err!("cannot write the output: {e}"));
+            return self.write_out(|w| w.write_all(&r.body));
         };
         config::write_private(&file, &r.body)?;
         let f = file.display();

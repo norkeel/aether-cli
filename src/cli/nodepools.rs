@@ -393,7 +393,7 @@ impl App {
                 taints,
                 wait,
             } => {
-                wait.check()?;
+                let wait = wait.timeout()?;
                 let t = self.resolve_cluster(&cluster).await?;
                 let mut body = CreateNodePoolRequest {
                     name,
@@ -439,8 +439,8 @@ impl App {
                     "Node pool {} accepted on cluster {}.",
                     p.pool.v.name, p.t.cluster.v.name
                 ));
-                if wait.wait {
-                    p.pool = self.wait_pool(&p, wait.timeout()).await?;
+                if let Some(timeout) = wait {
+                    p.pool = self.wait_pool(&p, timeout).await?;
                 }
                 self.print_pool(&p.pool)
             }
@@ -451,7 +451,7 @@ impl App {
                 max_nodes,
                 wait,
             } => {
-                wait.check()?;
+                let wait = wait.timeout()?;
                 let mut p = self.resolve_pool(&cluster, &pool).await?;
                 let cur = &p.pool.v;
                 if cur.suspended_at.is_some() {
@@ -493,22 +493,22 @@ impl App {
                 (body.min_nodes, body.desired_nodes, body.max_nodes) =
                     (Some(lo), Some(des), Some(hi));
                 p.pool = Obj::new(p.t.c.write(Method::PUT, &p.path(), &body, &[200]).await?)?;
-                if wait.wait {
-                    p.pool = self.wait_pool(&p, wait.timeout()).await?;
+                if let Some(timeout) = wait {
+                    p.pool = self.wait_pool(&p, timeout).await?;
                 }
                 self.print_pool(&p.pool)
             }
             PoolsCmd::Delete { pool, yes, wait } => {
-                wait.check()?;
+                let wait = wait.timeout()?;
                 let p = self.resolve_pool(&cluster, &pool).await?;
                 let name = &p.pool.v.name;
                 self.confirm(yes, "node pool", name).await?;
                 p.t.c.delete(&p.path()).await?;
                 self.eprintln(format_args!("Node pool {name} is being deleted."));
-                if !wait.wait {
+                let Some(timeout) = wait else {
                     return Ok(());
-                }
-                self.wait_gone(&format!("node pool {name}"), wait.timeout(), &p.path())
+                };
+                self.wait_gone(&format!("node pool {name}"), timeout, &p.path())
                     .await
             }
         }

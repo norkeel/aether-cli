@@ -4,13 +4,12 @@ use std::time::Duration;
 
 use clap::Subcommand;
 use reqwest::Method;
-use serde_json::Value;
 
 use super::catalog::Target;
 use super::{App, Obj, WaitArgs, raw_list, rfc3339};
 use crate::duration::GoDuration;
 use crate::err;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::models::{
     Cluster, CreateClusterRequest, MACHINE_READY, Machine, NodePool, UpgradeRequest,
     UpgradeResponse, cluster_status,
@@ -180,7 +179,7 @@ impl App {
                 public_endpoint,
                 wait,
             } => {
-                wait.check()?;
+                let wait = wait.timeout()?;
                 let (c, org) = self.scope().await?;
                 let body = CreateClusterRequest {
                     name,
@@ -197,18 +196,18 @@ impl App {
                     "Cluster {} accepted (id {}).",
                     cl.v.name, cl.v.id
                 ));
-                if wait.wait {
+                if let Some(timeout) = wait {
                     let t = Target {
                         c,
                         path: format!("{org}/clusters/{}", cl.v.id),
                         cluster: cl,
                     };
-                    cl = self.wait_cluster(&t, wait.timeout(), "").await?;
+                    cl = self.wait_cluster(&t, timeout, "").await?;
                 }
                 self.print_cluster(&cl)
             }
             ClustersCmd::Upgrade { cluster, to, wait } => {
-                wait.check()?;
+                let wait = wait.timeout()?;
                 let mut t = self.resolve_cluster(&cluster).await?;
                 let r =
                     t.c.write(
@@ -233,10 +232,10 @@ impl App {
                         "Warning: some node pools were not updated yet: {e}"
                     ));
                 }
-                if wait.wait {
+                if let Some(timeout) = wait {
                     // One deadline for both halves: --timeout bounds the whole wait.
-                    let deadline = tokio::time::Instant::now() + wait.timeout();
-                    t.cluster = self.wait_cluster(&t, wait.timeout(), &to).await?;
+                    let deadline = tokio::time::Instant::now() + timeout;
+                    t.cluster = self.wait_cluster(&t, timeout, &to).await?;
                     // What is left of --timeout, rounded so a give-up message
                     // reads "after 12m3s" rather than a nanosecond remainder.
                     // None left means the control plane took all of it.
@@ -248,7 +247,7 @@ impl App {
                         return Err(err!(
                             "gave up waiting for nodes of {} after {}: the control plane took all of it; the operation goes on in the background",
                             t.cluster.v.name,
-                            wait.timeout
+                            GoDuration::from_std(timeout)
                         ));
                     };
                     self.wait_nodes(&t, left, &to).await?;
@@ -256,16 +255,16 @@ impl App {
                 self.print_cluster(&t.cluster)
             }
             ClustersCmd::Delete { cluster, yes, wait } => {
-                wait.check()?;
+                let wait = wait.timeout()?;
                 let t = self.resolve_cluster(&cluster).await?;
                 let name = &t.cluster.v.name;
                 self.confirm(yes, "cluster", name).await?;
                 t.c.delete(&t.path).await?;
                 self.eprintln(format_args!("Cluster {name} is being deleted."));
-                if !wait.wait {
+                let Some(timeout) = wait else {
                     return Ok(());
-                }
-                self.wait_gone(&format!("cluster {name}"), wait.timeout(), &t.path)
+                };
+                self.wait_gone(&format!("cluster {name}"), timeout, &t.path)
                     .await
             }
         }
@@ -304,12 +303,7 @@ impl App {
                     Ok((c.status.clone(), done))
                 }
                 cluster_status::FAILED | cluster_status::DEGRADED | cluster_status::DELETING => {
-                    Err(err!(
-                        "cluster {} is {}: {}",
-                        c.name,
-                        c.status,
-                        c.status_message.clone().unwrap_or_default()
-                    ))
+                    Err(cluster_state_err(c))
                 }
                 _ => {
                     saw_change = true;
@@ -345,12 +339,7 @@ impl App {
             // A deleting cluster's pools all read deleting and are skipped,
             // which would count as 0/0 nodes done.
             if cl.status == cluster_status::FAILED || cl.status == cluster_status::DELETING {
-                return Err(err!(
-                    "cluster {} is {}: {}",
-                    cl.name,
-                    cl.status,
-                    cl.status_message.unwrap_or_default()
-                ));
+                return Err(cluster_state_err(&cl));
             }
             let pools: Vec<NodePool> = self.list_pools(t).await?.into_iter().map(|p| p.v).collect();
             let (mut total, mut done) = (0, 0);
@@ -359,11 +348,8 @@ impl App {
                 if p.suspended_at.is_some() || p.status == crate::models::pool_status::DELETING {
                     continue;
                 }
-                let ms = match t
-                    .c
-                    .get(&format!("{}/nodepools/{}/machines", t.path, p.id), &[])
-                    .await
-                {
+                let machines = format!("{}/nodepools/{}/machines", t.path, p.id);
+                let mut ms = match t.c.get(&machines, &[]).await {
                     Ok(v) => v,
                     // The pool went away since it was listed: the next poll
                     // lists the pools again.
@@ -378,13 +364,8 @@ impl App {
                     }
                     Err(e) => return Err(e),
                 };
-                let items = ms.get("items").cloned().unwrap_or(Value::Array(Vec::new()));
-                let ms: Vec<Machine> = if items.is_null() {
-                    Vec::new()
-                } else {
-                    crate::api::decode(&items)?
-                };
-                for m in ms {
+                for m in crate::api::take_items(&mut ms, &machines)? {
+                    let m: Machine = crate::api::decode(&m)?;
                     total += 1;
                     if m.status == MACHINE_READY && version_reached(&m.k8s_version, want) {
                         done += 1;
@@ -398,4 +379,14 @@ impl App {
         })
         .await
     }
+}
+
+/// The error a wait ends with when the cluster fails or is being deleted.
+fn cluster_state_err(c: &Cluster) -> Error {
+    err!(
+        "cluster {} is {}: {}",
+        c.name,
+        c.status,
+        c.status_message.as_deref().unwrap_or_default()
+    )
 }
