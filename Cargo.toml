@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 description = "The Norkeel command-line tool: clusters, node pools, authorized networks and kubeconfigs"
 repository = "https://github.com/norkeel/aether-cli"
+license = "Apache-2.0"
 publish = false
 
 [[bin]]
