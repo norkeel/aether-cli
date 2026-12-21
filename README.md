@@ -115,3 +115,7 @@ native runners for each system and publishes them, with
 ## License
 
 Copyright 2026 Norkeel. Licensed under the [Apache License, Version 2.0](LICENSE).
+
+Each release archive also carries `THIRD-PARTY-LICENSES.txt`, the licenses of
+the crates (and, on Linux, musl libc) built into the binary, written by
+`scripts/third-party-licenses.py`.

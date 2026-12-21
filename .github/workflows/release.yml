@@ -11,6 +11,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - .cargo/**
+      - scripts/third-party-licenses.py
       - .github/workflows/release.yml
 
 permissions:
@@ -78,6 +79,9 @@ jobs:
           # (norkeel, not ./norkeel), as the README's `tar -xzf … norkeel` needs.
           mkdir -p stage dist
           cp README.md LICENSE stage/
+          # The licenses of the crates (and musl) built into the binary.
+          py="$(command -v python3 || command -v python)"
+          "$py" scripts/third-party-licenses.py "$TARGET" stage/THIRD-PARTY-LICENSES.txt
           if [[ "$TARGET" == *windows* ]]; then
             cp "target/$TARGET/release/norkeel.exe" stage/
             (cd stage && 7z a -tzip "../dist/$name.zip" *)
