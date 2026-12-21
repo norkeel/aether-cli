@@ -75,13 +75,13 @@ jobs:
         run: |
           name="norkeel_${NORKEEL_VERSION}_${ARCHIVE_SUFFIX}"
           mkdir -p stage dist
-          cp README.md stage/
+          cp README.md LICENSE stage/
           if [[ "$TARGET" == *windows* ]]; then
             cp "target/$TARGET/release/norkeel.exe" stage/
-            (cd stage && 7z a -tzip "../dist/$name.zip" norkeel.exe README.md)
+            (cd stage && 7z a -tzip "../dist/$name.zip" norkeel.exe README.md LICENSE)
           else
             cp "target/$TARGET/release/norkeel" stage/
-            tar -czf "dist/$name.tar.gz" -C stage norkeel README.md
+            tar -czf "dist/$name.tar.gz" -C stage norkeel README.md LICENSE
           fi
           ls -l dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

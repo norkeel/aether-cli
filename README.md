@@ -111,3 +111,7 @@ commit in `OPENAPI_REF`; `scripts/fetch-openapi.sh <sha>` moves it.
 Releases: push a `vX.Y.Z` tag; the Release workflow builds the archives on
 native runners for each system and publishes them, with
 `norkeel_<version>_SHA256SUMS`, on the GitHub release.
+
+## License
+
+Copyright 2026 Norkeel. Licensed under the [Apache License, Version 2.0](LICENSE).
