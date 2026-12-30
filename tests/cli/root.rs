@@ -43,18 +43,18 @@ async fn help_lists_every_command() {
 #[tokio::test]
 async fn wait_default_timeout() {
     let h = Harness::new().await;
-    for cmd in [
-        ["clusters", "create"],
-        ["clusters", "upgrade"],
-        ["clusters", "delete"],
-        ["nodepools", "create"],
-        ["nodepools", "scale"],
-        ["nodepools", "delete"],
+    for (group, cmd, default) in [
+        ("clusters", "create", "30m0s"),
+        ("clusters", "upgrade", "2h0m0s"),
+        ("clusters", "delete", "30m0s"),
+        ("nodepools", "create", "30m0s"),
+        ("nodepools", "scale", "30m0s"),
+        ("nodepools", "delete", "30m0s"),
     ] {
-        let r = h.run(&[cmd[0], cmd[1], "-h"]).await.ok();
+        let r = h.run(&[group, cmd, "-h"]).await.ok();
         assert!(
-            squash(&r.out).contains("how long --wait waits [default: 30m0s]"),
-            "{cmd:?}: {}",
+            squash(&r.out).contains(&format!("how long --wait waits [default: {default}]")),
+            "{group} {cmd}: {}",
             r.out
         );
     }
