@@ -33,7 +33,8 @@ See regions with  norkeel regions  and versions with  norkeel versions.";
 const UPGRADE_ABOUT: &str =
     "Upgrade a cluster's Kubernetes version. The target is a patch on the same
 minor, or exactly the next minor (1.33 → 1.34, not 1.35). Node pools roll
-after the control plane.";
+after the control plane, all at the same time. In each pool one node after the
+other is replaced, and that takes about 10 minutes per node.";
 
 const DELETE_ABOUT: &str =
     "Delete a cluster, its node pools, volumes and load balancers. This cannot
@@ -72,7 +73,8 @@ pub enum ClustersCmd {
     /// Upgrade a cluster to the next patch or minor version
     #[command(
         long_about = UPGRADE_ABOUT,
-        mut_arg("wait", |a| a.help("wait until the control plane and every node run the new version"))
+        mut_arg("wait", |a| a.help("wait until the control plane and every node run the new version")),
+        mut_arg("timeout", |a| a.default_value("2h0m0s"))
     )]
     Upgrade {
         cluster: String,
