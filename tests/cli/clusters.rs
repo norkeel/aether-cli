@@ -642,11 +642,12 @@ async fn clusters_rotate_kubeconfig_private_has_no_download_hint() {
     }
 }
 
-// The API cannot read the state for a moment, or a gateway does not reach the
-// API: the rotation goes on, and so does the wait.
+// The API cannot read the state for a moment (it answers 500 when it does not
+// reach the management cluster), or a gateway does not reach the API: the
+// rotation goes on, and so does the wait.
 #[tokio::test]
 async fn clusters_rotate_kubeconfig_wait_retries() {
-    for code in [502, 503, 504] {
+    for code in [500, 502, 503, 504] {
         let h = Harness::new().await.signed_in();
         h.api.add_cluster("web", true);
         h.api.fail(
