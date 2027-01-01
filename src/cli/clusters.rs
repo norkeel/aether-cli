@@ -41,7 +41,8 @@ working, in CI pipelines too, and so do the client certificates that the
 cluster signed for its users. Only those from before Norkeel offered rotation
 work until they expire. Do this when somebody who had the kubeconfig leaves, or
 when it may have been exposed. It stops the file, not what was done with it: if
-somebody you don't trust may have used it, rotate, then replace the cluster.
+somebody you don't trust may have used it, rotate, back up your data, then
+replace the cluster and the passwords and keys that were in its Secrets.
 
 Nodes and workloads keep running. The cluster's Kubernetes API restarts, so
 open watches, logs and exec sessions end once. ServiceAccount tokens and
