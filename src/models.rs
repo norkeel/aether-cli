@@ -149,6 +149,18 @@ pub struct UpgradeResponse {
     pub workers_error: Option<String>,
 }
 
+/// The last rotation of a cluster's admin kubeconfig.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct KubeconfigRotation {
+    /// none, rotating or done
+    pub state: String,
+    #[serde(default)]
+    pub requested_at: Option<String>,
+}
+
+/// The state of a rotation once the cluster refuses the old kubeconfigs.
+pub const ROTATION_DONE: &str = "done";
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ValidationError {
     pub field: String,

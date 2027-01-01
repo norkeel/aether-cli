@@ -61,40 +61,47 @@ info:
     | Minimum role | Operations |
     |---|---|
     | `viewer` | Every `GET`, except those listed below; the SSE token mints; `POST …/clusters/{clusterID}/metrics` (a read); support tickets (create, update, messages, attachments) |
-    | `member` | Create, update and delete clusters and node pools; `PUT …/network`; `POST …/upgrade`; `GET …/kubeconfig` and `…/proxy-kubeconfig`; `GET` and `DELETE …/proxy-tokens/{tokenID}`; `GET …/webhooks/{webhookID}/deliveries`; `POST …/registry/repositories/{repoName}/tags/{tag}/scan` |
+    | `member` | Create, update and delete clusters and node pools; `PUT …/network`; `POST …/upgrade`; `GET …/kubeconfig` and `…/proxy-kubeconfig`; `POST …/kubeconfig/rotation`; `GET` and `DELETE …/proxy-tokens/{tokenID}`; `GET …/webhooks/{webhookID}/deliveries`; `POST …/registry/repositories/{repoName}/tags/{tag}/scan` |
     | `owner` | `POST …/api-tokens` (create an API token) |
     | `admin` | Everything else: organization update, member invite and removal, listing, reading and revoking API tokens, webhook writes (incl. `rotate-secret` and `test`), budget writes, the audit log, every registry write (enable, disable, repository delete, robot accounts, robot rotate, cleanup policies incl. `dry-run` and `run`), payment methods, `setup-intent` |
 
     Some operations are stricter than this table and say so in their own
-    description: deleting the organization, changing a member's role or
+    description: deleting the organization, changing
     `payment_mode`, paying an invoice (including its confirm step) and discounts (owner or admin login,
-    API tokens refused). A Bridge user inviting a member cannot grant a role
-    above their own, so only an owner can add an owner; an organization API
-    token with role `admin` may grant any role, `owner` included (this is how
-    ownership is transferred with an API token — which only an owner can
-    create). A `member` or `viewer` token cannot add or remove members at all:
-    those operations require `admin` and refuse it with `403`
-    `insufficient_role`. Removing an owner member requires an owner login or
-    an organization API token with role `admin`; changing an owner's role or
-    granting `owner` through the member update requires an owner login. Removing or demoting the organization's
-    last owner is refused for every caller with `409` `last_owner`.
+    API tokens refused); changing a member's role (owner or admin login, or an
+    organization API token with role `admin`). Nobody can grant a role above
+    their own, so only an owner makes another owner, signed in to the Bridge:
+    an organization API token with role `admin` may grant every role except
+    `owner`, and is refused that one with `403` `token_not_permitted`. A
+    `member` or `viewer` token cannot add, change or remove members
+    at all: those operations require `admin` and refuse it with `403`
+    `insufficient_role`. Removing an owner member and changing an owner's role
+    require an owner login or an organization API token with role `admin`.
+    Removing or demoting the organization's
+    last owner, or its last owner who has accepted and can sign in, is refused
+    for every caller with `409` `last_owner`.
+
+    **A new member has no access until they accept.** Adding a member, with an
+    API token or a login, only offers the membership: the person signs in to
+    the Bridge with that email address and accepts or declines it there. Until
+    then the member reads `pending: true`.
 
     **API tokens.** In the role policy an organization API token acts with
     its own stored `role` — `viewer`, `member` or `admin`, chosen when it is
     created; `admin` is the default and behaves exactly as every token did
     before token roles existed — except on the API Tokens operations, which
     refuse every API token (`token_not_permitted`) — a token cannot create,
-    list or revoke tokens. The stricter operations above also refuse every API token:
-    deleting the organization, changing a member's role or `payment_mode`,
+    list or revoke tokens. These stricter operations also refuse every API token:
+    deleting the organization, changing `payment_mode`,
     paying an invoice and discounts.
     A `machine` token (minted by the platform for a cluster's cloud
     controller or a proxy kubeconfig) never acts as an organization member:
     it is refused on every operation except the load-balancer operations a
     cloud-controller token was minted for.
 
-    ⚠ An organization API token with role `admin` acts with
-    OWNER-EQUIVALENT power over membership — it can add an `owner` and remove
-    one — and no API token is bound to the member who created it: removing or
+    ⚠ An organization API token with role `admin` can demote and remove an
+    owner (except the last one), which an admin login cannot, and it can add
+    admins. No API token is bound to the member who created it: removing or
     demoting that member leaves the token working. After removing or demoting an owner, revoke the API tokens
     they created. The API Tokens list is the primary record: each token
     records `created_by_member_id` and `created_by_email`, and the email is
@@ -162,6 +169,16 @@ info:
     `…/login/finish`) have a stricter budget of **10 requests per minute per
     client address** (burst 5), on top of the limit above. It is keyed on the
     address only: a credential sent with the request does not change it.
+
+    ## Request size
+
+    A request body may be at most **64 KiB**. Creating a support ticket or a
+    ticket message accepts up to **256 KiB** (attachments do not count: they
+    are uploaded separately). A larger body is refused with `413` and
+    `error.code` `request_too_large`. A body sent without a `Content-Length`
+    header is cut off at the same size and can be refused with `400`
+    `bad_request` instead. A few operations accept less. `kubectl` traffic
+    through the API is not subject to this limit.
 
     ## Pagination
 
@@ -595,6 +612,106 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
+  /api/v1/member-invites:
+    get:
+      tags: [Organizations]
+      operationId: listMemberInvites
+      security:
+        - bearerPortalJwt: []
+      summary: List the memberships waiting for the caller
+      description: >-
+        The memberships offered to the caller's verified email that no login
+        has accepted yet, oldest first, at most 100. The Bridge shows them
+        after sign-in. Only a user login with a verified email may call it: an
+        API token is refused with `403` `token_not_permitted`, an unverified
+        email with `403` `email_unverified`. Always empty with database
+        enforcement off, where members are admitted by email.
+      responses:
+        '200':
+          description: The waiting memberships.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberInviteList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/v1/member-invites/{memberID}/accept:
+    parameters:
+      - $ref: '#/components/parameters/MemberID'
+    post:
+      tags: [Organizations]
+      operationId: acceptMembership
+      security:
+        - bearerPortalJwt: []
+      summary: Accept a membership waiting for the caller
+      description: >-
+        Binds the membership to the caller's own login, which gives the caller
+        access to the organization with the role offered, and writes a
+        `member.accept` event to the organization's audit log. Only a
+        membership that `GET /api/v1/member-invites` lists can be accepted;
+        any other id is a `404`. Callers as for the list.
+      responses:
+        '200':
+          description: The organization joined.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberInviteAcceptanceResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: >-
+            `conflict` — the caller already belongs to the organization, as a
+            member with another email. Nothing was changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/member-invites/{memberID}/decline:
+    parameters:
+      - $ref: '#/components/parameters/MemberID'
+    post:
+      tags: [Organizations]
+      operationId: declineMembership
+      security:
+        - bearerPortalJwt: []
+      summary: Decline a membership waiting for the caller
+      description: >-
+        Removes the membership and writes a `member.decline` event, without
+        the caller's network address, to the organization's audit log. Only a
+        membership that
+        `GET /api/v1/member-invites` lists can be declined; any other id is a
+        `404`. Callers as for the list.
+      responses:
+        '204':
+          description: Declined; the membership is gone.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: >-
+            `last_owner` — the caller is the organization's only owner.
+            Nothing was changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /api/v1/member-invites/accept:
     post:
       tags: [Organizations]
@@ -631,6 +748,126 @@ paths:
         '422':
           $ref: '#/components/responses/ValidationErrorResponse'
 
+  /api/v1/sign-ins:
+    post:
+      tags: [Organizations]
+      operationId: recordSignIn
+      security:
+        - bearerPortalJwt: []
+      summary: Record the caller's sign-in in their organizations' audit logs
+      description: >-
+        Writes a `member.sign_in` event, with the address the API derived for
+        the request (never one the body names), to the audit log of every
+        organization the caller is a member of. The portal calls it once,
+        right after a sign-in succeeds. Only a user login may call it; an API
+        token is refused with `403` `token_not_permitted`. At most 10 calls an
+        hour per login (burst 5); beyond that `429`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [method]
+              additionalProperties: false
+              properties:
+                method:
+                  type: string
+                  enum: [password, passkey]
+                  description: How the caller signed in.
+      responses:
+        '204':
+          description: Recorded (in no organization when the caller has none).
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationErrorResponse'
+
+  /api/v1/announcements:
+    get:
+      tags: [Organizations]
+      operationId: listAnnouncements
+      security:
+        - bearerPortalJwt: []
+      summary: List the notices from Norkeel under the Bridge's bell
+      description: >-
+        The newest notices Norkeel published to every customer (at most 50),
+        newest first, each with whether the caller has read it (the bell's
+        badge counts the unread ones). Read state belongs
+        to the login, on every device. A notice only informs: nothing is
+        acknowledged or accepted. Only a user login may call it; an API token
+        is refused with `403` `token_not_permitted`.
+      responses:
+        '200':
+          description: The notices.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnnouncementList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/v1/announcements/read-all:
+    post:
+      tags: [Organizations]
+      operationId: markAllAnnouncementsRead
+      security:
+        - bearerPortalJwt: []
+      summary: Mark the listed notices read
+      description: >-
+        Records the notices the caller's bell listed as read. Only the ids
+        sent are marked, so a notice published after the list was read
+        stays unread; ids that name no notice are skipped. Only a user login
+        may call it (`403` `token_not_permitted` otherwise).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MarkAnnouncementsReadRequest'
+      responses:
+        '204':
+          description: The listed notices are read.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '422':
+          $ref: '#/components/responses/ValidationErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/v1/announcements/{announcementID}/read:
+    parameters:
+      - $ref: '#/components/parameters/AnnouncementID'
+    post:
+      tags: [Organizations]
+      operationId: markAnnouncementRead
+      security:
+        - bearerPortalJwt: []
+      summary: Mark one notice read
+      description: >-
+        Records the notice as read by the caller; a repeat changes nothing.
+        Only a user login may call it (`403` `token_not_permitted`
+        otherwise).
+      responses:
+        '204':
+          description: The notice is read.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
   /api/v1/organizations/{orgID}/members:
     parameters:
       - $ref: '#/components/parameters/OrgID'
@@ -657,12 +894,17 @@ paths:
       operationId: createMember
       summary: Invite an organization member
       description: >-
-        Adds a member. Requires the `admin` role. For a Bridge user the
+        Adds a member. The person has no access to the organization until
+        they accept: they sign in to the Bridge with this email address, which
+        must be verified, and accept or decline the invitation shown there.
+        Until then the member reads `pending: true`, and nobody is emailed.
+        Requires the `admin` role. For a Bridge user the
         requested `role` may not be above the caller's own role (only an owner
         may add an `owner`) — refused with `403` `insufficient_role`. An
-        organization API token is held to the same bound by its own role,
-        except that a token with role `admin` may grant any role, `owner`
-        included.
+        organization API token is held to the same bound by its own role: a
+        token with role `admin` may grant every role except `owner`, which is
+        refused with `403` `token_not_permitted` (an owner makes another owner
+        in the Bridge).
         An email that already belongs to a member of the organization —
         compared case-insensitively — is refused with `409` `conflict`.
         `email` must be one plain email address at a host name (no display
@@ -677,7 +919,7 @@ paths:
               $ref: '#/components/schemas/CreateMemberRequest'
       responses:
         '201':
-          description: Member invited.
+          description: Member added; `pending` until the person accepts.
           content:
             application/json:
               schema:
@@ -724,11 +966,15 @@ paths:
       operationId: updateMember
       summary: Update an organization member's role
       description: >-
-        Changes a member's role. Requires an `owner` or `admin` Bridge login;
-        API tokens are refused with `403` `token_not_permitted`. Changing an
-        owner's role, or granting the `owner` role, requires an `owner` login
-        — an admin is refused with `403` `insufficient_role`. Demoting the
-        organization's last owner is refused with `409` `last_owner`.
+        Changes a member's role and keeps the membership, accepted or not.
+        Requires an `owner` or `admin` Bridge login, or an organization API
+        token with role `admin`. Changing an owner's role requires an `owner`
+        login or such a token — an admin login is refused with `403`
+        `insufficient_role`. Granting the `owner` role requires an `owner`
+        login — an admin login is refused with `403` `insufficient_role`, an
+        API token with `403` `token_not_permitted`. Demoting the
+        organization's last owner, or the last one who can sign in, is refused
+        with `409` `last_owner`.
       requestBody:
         required: true
         content:
@@ -760,8 +1006,9 @@ paths:
         '409':
           description: >-
             `last_owner` — the change would remove or demote the
-            organization's last owner. Refused for every caller; add another
-            owner first. Nothing was changed.
+            organization's last owner, or leave only owners who have not
+            accepted yet and cannot sign in. Refused for every caller; add
+            another owner, who accepts, first. Nothing was changed.
           content:
             application/json:
               schema:
@@ -776,7 +1023,8 @@ paths:
         Removes a member. Requires the `admin` role. Removing an owner requires
         an `owner` login or an organization API token with role `admin` — an
         admin login is refused with `403` `insufficient_role`. Removing the organization's
-        last owner is refused with `409` `last_owner`.
+        last owner, or the last one who can sign in, is refused with `409`
+        `last_owner`.
       responses:
         '204':
           description: Member removed.
@@ -789,8 +1037,9 @@ paths:
         '409':
           description: >-
             `last_owner` — the change would remove or demote the
-            organization's last owner. Refused for every caller; add another
-            owner first. Nothing was changed.
+            organization's last owner, or leave only owners who have not
+            accepted yet and cannot sign in. Refused for every caller; add
+            another owner, who accepts, first. Nothing was changed.
           content:
             application/json:
               schema:
@@ -811,7 +1060,7 @@ paths:
         login (the Keycloak user id), and whether any other member row, in
         any organization, is bound to that login or carries the member's
         email (case-insensitive). For any other member (unbound, or bound
-        only by the background binding job) the answer is `login_id: null`,
+        without ever accepting) the answer is `login_id: null`,
         `other_membership: true`, and nothing is looked up, except that the
         caller's own member row always returns its login. With database
         enforcement on, an organization's creator counts as accepted when
@@ -874,12 +1123,11 @@ paths:
       description: >-
         Creates a new API token. The raw `token` secret is returned only in this
         response and is never retrievable again. Requires the `owner` role on
-        a Bridge login (an API token with role `admin` can grant any member
-        role, so minting one is owner-only); an API token cannot mint a token
+        a Bridge login (an API token with role `admin` can demote and remove
+        an owner, so minting one is owner-only); an API token cannot mint a token
         and is refused with `403` `token_not_permitted`.
         The token acts with this role in the organization's route policy;
-        `admin` (default) keeps today's behaviour, incl. granting and removing
-        owners. `owner` and `machine` are refused with 422. The scopes
+        `admin` is the default. `owner` and `machine` are refused with 422. The scopes
         `k8s:proxy` and `ccm:*` are reserved for platform-minted tokens and are
         refused with 422 (`field` `scopes`, `code` `reserved`).
       requestBody:
@@ -1205,6 +1453,51 @@ paths:
         '422':
           $ref: '#/components/responses/ValidationErrorResponse'
 
+  /api/v1/organizations/{orgID}/tickets/unread:
+    parameters:
+      - $ref: '#/components/parameters/OrgID'
+    get:
+      tags: [Support]
+      operationId: listUnreadTickets
+      summary: List tickets with an unread reply
+      description: >-
+        The organization's tickets with a reply from Norkeel support that no
+        member has read yet (see `Ticket.unread`). Any role.
+      responses:
+        '200':
+          description: The unread tickets.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UnreadTicketList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/OrgForbidden'
+
+  /api/v1/organizations/{orgID}/tickets/{ticketID}/read:
+    parameters:
+      - $ref: '#/components/parameters/OrgID'
+      - $ref: '#/components/parameters/TicketID'
+    post:
+      tags: [Support]
+      operationId: markTicketRead
+      summary: Mark a support ticket read
+      description: >-
+        Records that a member of the organization has read the ticket, so its
+        replies from Norkeel support stop counting as unread for the whole
+        organization. Writes only while a reply is unread. A platform-admin
+        caller marks nothing. Any role.
+      responses:
+        '204':
+          description: Read, or nothing was unread.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/OrgForbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
   /api/v1/organizations/{orgID}/tickets/{ticketID}:
     parameters:
       - $ref: '#/components/parameters/OrgID'
@@ -1435,8 +1728,8 @@ paths:
           description: >-
             `true` leaves out `stream.open` events, the record written when a
             token opens a live-update stream (before RLS 0014, when every
-            Bridge page load opened one). Bridge's dashboard card sets it; by
-            default every event is listed.
+            Bridge page load opened one), and `member.sign_in` events. Bridge's
+            dashboard card sets it; by default every event is listed.
           schema:
             type: boolean
             default: false
@@ -1694,7 +1987,96 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           description: >-
-            The cluster is not yet ready (control plane still provisioning).
+            The cluster is not yet ready (control plane still provisioning), or a
+            rotation of the kubeconfig has just been requested (code `rotating`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/organizations/{orgID}/clusters/{clusterID}/kubeconfig/rotation:
+    parameters:
+      - $ref: '#/components/parameters/OrgID'
+      - $ref: '#/components/parameters/ClusterID'
+    get:
+      tags: [Clusters]
+      operationId: getKubeconfigRotation
+      summary: Get the last rotation of the admin kubeconfig
+      description: >-
+        Returns whether the last rotation that was requested is finished.
+      responses:
+        '200':
+          description: The last rotation, with the state `none` if there was none.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KubeconfigRotation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/OrgForbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The control plane is still being created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    post:
+      tags: [Clusters]
+      operationId: rotateKubeconfig
+      summary: Rotate the admin kubeconfig
+      description: >-
+        Issues a new admin kubeconfig and stops every admin kubeconfig of the
+        cluster that was downloaded before, for all members. Use it after
+        somebody who had one leaves, or when one got into the wrong hands. The
+        cluster's API restarts, which ends open `kubectl` sessions; workloads
+        and nodes go on.
+
+
+        It takes about a minute. Poll `getKubeconfigRotation` until the state is
+        `done`, then download the new file with `getKubeconfig`.
+
+
+        Client certificates that the cluster itself issued through a
+        `CertificateSigningRequest` (signer
+        `kubernetes.io/kube-apiserver-client`) stop as well. ServiceAccount
+        tokens and the files from `getProxyKubeconfig` do not: delete the
+        ServiceAccount, or use `revokeProxyToken`. An admin kubeconfig or a
+        client certificate from before Norkeel offered rotation cannot be
+        stopped, and works until it expires, at most one year after it was
+        issued.
+
+
+        Somebody who had an admin kubeconfig could also have given themselves
+        other access with it. After a leak, check the cluster's role bindings,
+        ServiceAccounts and CertificateSigningRequests too.
+
+
+        Extension API servers that run inside the cluster, such as the metrics
+        server, go on accepting the certificate in an old file until it expires.
+        That only helps somebody who can connect to one directly, from inside
+        the cluster.
+      responses:
+        '202':
+          description: The rotation was requested.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KubeconfigRotation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/OrgForbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The cluster is not running.
           content:
             application/json:
               schema:
@@ -2217,6 +2599,13 @@ paths:
       description: >-
         Partial update. Any omitted field keeps its stored value. The merged
         result must satisfy `min_nodes <= desired_nodes <= max_nodes`.
+
+        The size of a pool's nodes (`vcpus`, `memory_gb`, `disk_gb`) is set when
+        the pool is created. A request that changes it is refused with 422
+        `immutable`; create a new pool with the size you need instead. On a
+        cluster with a package, the replacement for a pool that has run is not
+        covered by the package: it is charged in full on top of the package fee,
+        also after the old pool is deleted.
 
         A suspended pool (`suspended_at` set) cannot be changed: the request is
         refused with 409 `pool_suspended` until the unpaid invoice is paid.
@@ -2877,20 +3266,47 @@ paths:
         '403':
           $ref: '#/components/responses/OrgForbidden'
 
+  /api/v1/fx-rate:
+    get:
+      tags: [Billing]
+      operationId: getPublicFXRate
+      summary: Get the current euro to US dollar exchange rate (public)
+      description: >-
+        The same rate as `GET /api/v1/organizations/{orgID}/billing/fx-rate`,
+        with no credential: what the public website shows dollar prices at.
+        `null` while no rate is stored. Any origin may read it
+        (`Access-Control-Allow-Origin: *`), and it may be cached for an hour.
+      security: []
+      responses:
+        '200':
+          description: The latest rate, or `null`.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [fx_rate]
+                properties:
+                  fx_rate:
+                    oneOf:
+                      - $ref: '#/components/schemas/FXRate'
+                      - type: 'null'
+
   /api/v1/organizations/{orgID}/billing/fx-rate:
     parameters:
       - $ref: '#/components/parameters/OrgID'
     get:
       tags: [Billing]
       operationId: getFXRate
-      summary: Get the latest euro to US dollar reference rate
+      summary: Get the current euro to US dollar exchange rate
       description: >-
-        Returns the most recent euro foreign exchange reference rate for the
-        US dollar dated today or earlier, as the European Central Bank
-        published it, or `null` while none is stored. Prices are set in euro;
-        this is the rate the portal shows dollar prices at. An invoice paid
-        in US dollars is converted at the most recent rate published when it
-        is issued and keeps it (`Invoice.fx_rate`).
+        Returns the exchange rate an invoice paid in US dollars would apply
+        now, based on the most recent euro foreign exchange reference rate
+        for the US dollar that the European Central Bank published, dated
+        today or earlier, or `null` while none is stored. Prices are set in
+        euro; this rate is what the portal shows dollar prices at. An
+        invoice paid in US dollars applies the rate based on the most recent
+        reference rate published when it is issued, and keeps it
+        (`Invoice.fx_rate`).
       responses:
         '200':
           description: The latest rate, or `null`.
@@ -3836,6 +4252,44 @@ paths:
         '422':
           $ref: '#/components/responses/ValidationErrorResponse'
 
+  /api/v1/admin/organizations/{orgID}/audit-log:
+    parameters:
+      - $ref: '#/components/parameters/OrgID'
+    get:
+      tags: [Admin]
+      operationId: adminListAuditLog
+      security:
+        - bearerPortalJwt: []
+      summary: List one organization's audit log
+      description: >-
+        The organization's audit log as its members see it
+        (`listAuditLog`), sign-ins included, each address with its
+        location. Requires the `platform-admin` realm role. An unknown
+        organization answers an empty page.
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - name: hide_connections
+          in: query
+          required: false
+          description: As on `listAuditLog`.
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: A page of audit events.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditEventList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
   /api/v1/admin/organizations/{orgID}/dunning:
     parameters:
       - $ref: '#/components/parameters/OrgID'
@@ -4021,6 +4475,85 @@ paths:
           $ref: '#/components/responses/NotFound'
         '422':
           $ref: '#/components/responses/ValidationErrorResponse'
+
+  /api/v1/admin/announcements:
+    get:
+      tags: [Admin]
+      operationId: adminListAnnouncements
+      security:
+        - bearerPortalJwt: []
+      summary: List the notices published to every customer
+      description: >-
+        The newest notices (at most 50), newest first, with who published
+        each and how many logins have read it. Requires the `platform-admin`
+        realm role.
+      responses:
+        '200':
+          description: The notices.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminAnnouncementList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [Admin]
+      operationId: adminCreateAnnouncement
+      security:
+        - bearerPortalJwt: []
+      summary: Publish a notice to every customer
+      description: >-
+        Publishes a notice at once to the bell of every customer in the
+        Bridge. The text is shown as plain text, never as markup. No e-mail
+        is sent. Requires the `platform-admin` realm role; audited as
+        `announcement.create`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAnnouncementRequest'
+      responses:
+        '201':
+          description: Published.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminAnnouncement'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationErrorResponse'
+
+  /api/v1/admin/announcements/{announcementID}:
+    parameters:
+      - $ref: '#/components/parameters/AnnouncementID'
+    delete:
+      tags: [Admin]
+      operationId: adminDeleteAnnouncement
+      security:
+        - bearerPortalJwt: []
+      summary: Remove a notice from every customer's bell
+      description: >-
+        Removes the notice and who read it. Requires the `platform-admin`
+        realm role; audited as `announcement.delete`.
+      responses:
+        '204':
+          description: Removed.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
 
   /api/v1/admin/tickets:
     get:
@@ -4336,6 +4869,14 @@ components:
         (`/api/v1/admin`).
 
   parameters:
+    AnnouncementID:
+      name: announcementID
+      in: path
+      required: true
+      description: Announcement UUID.
+      schema:
+        type: string
+        format: uuid
     OrgID:
       name: orgID
       in: path
@@ -4498,9 +5039,9 @@ components:
         operations named in the API description: deleting the organization,
         changing a member's role or `payment_mode`, paying an invoice including
         its confirm step, and discounts; and for a cluster-pinned machine token
-        every operation except the `loadbalancer-ips` and `loadbalancer-vms`
-        operations). `email_unverified` when a Bridge user's e-mail address
-        is not verified (see Authentication).
+        every operation except the `loadbalancer-vms` operations).
+        `email_unverified` when a Bridge user's e-mail address is not verified
+        (see Authentication).
       content:
         application/json:
           schema:
@@ -4653,9 +5194,10 @@ components:
             The currency the organization pays its invoices in. `EUR` (the
             default for every organization) or `USD`. Prices and every
             invoice document stay in EUR; a USD invoice is additionally
-            converted at the ECB euro reference rate for USD, the most recent
-            one published when the invoice is issued, and the USD amount is
-            fixed on the invoice (`Invoice.payable_cents`). Applies to
+            converted at an exchange rate based on the ECB euro reference rate
+            for USD, the most recent one published when the invoice is issued,
+            and the USD amount is fixed on the invoice
+            (`Invoice.payable_cents`). Applies to
             invoices issued after it is set; an issued invoice keeps its own
             `currency`. Always present. Changed with `billing_currency` on
             updateOrganization.
@@ -4681,6 +5223,15 @@ components:
           type: string
         slug:
           type: string
+          pattern: '^[a-z][a-z0-9-]{1,19}[a-z0-9]$'
+          description: >-
+            Unique, and fixed once the organization exists. 3 to 21 lower-case
+            letters, digits and hyphens, starting with a letter and not ending
+            with a hyphen; anything else is a 422. A cluster name shares 22
+            characters with it, so a short slug leaves room for longer cluster
+            names. The slug of a deleted organization stays taken (409) while
+            backups of its clusters may exist, at least 16 days. `csi` and
+            slugs that end in `-fs-data` or `-fs-meta` are reserved (409).
         billing_email:
           type: [string, 'null']
           maxLength: 254
@@ -4700,6 +5251,10 @@ components:
           type: string
         slug:
           type: string
+          description: >-
+            Cannot be changed. Omit it, or send the organization's current
+            slug; any other value is a 422 (`immutable`) and nothing is
+            changed.
         billing_email:
           type: [string, 'null']
           maxLength: 254
@@ -4742,7 +5297,7 @@ components:
 
     Member:
       type: object
-      required: [id, org_id, email, role, created_at]
+      required: [id, org_id, email, role, created_at, pending]
       properties:
         id:
           type: string
@@ -4761,9 +5316,49 @@ components:
         accepted_at:
           type: [string, 'null']
           format: date-time
+          description: >-
+            When the person accepted the membership. Omitted until they do,
+            and for some organization creators who never had to.
         created_at:
           type: string
           format: date-time
+        pending:
+          type: boolean
+          description: >-
+            True until the person accepts the membership. A pending member has
+            no access to the organization.
+
+    MemberInvite:
+      type: object
+      description: A membership waiting for the signed-in person's answer.
+      required: [id, org_id, org_name, org_slug, role, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: The member's id, which the accept and decline operations take.
+        org_id:
+          type: string
+          format: uuid
+        org_name:
+          type: string
+        org_slug:
+          type: string
+        role:
+          type: string
+          enum: [owner, admin, member, viewer]
+        created_at:
+          type: string
+          format: date-time
+
+    MemberInviteList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberInvite'
 
     CreateMemberRequest:
       type: object
@@ -4803,7 +5398,8 @@ components:
           format: uuid
           description: >-
             The organization the caller was just bound to, or null when no
-            pending invite matched the proof.
+            pending invite matched the proof (never null when a membership is
+            accepted by its id).
 
     MemberAccountUsage:
       type: object
@@ -4959,8 +5555,9 @@ components:
             period_end}`. `amount_cents` and `currency` are the invoice total
             in EUR, as always; `payment_currency` and `payment_amount_cents`
             are what the invoice asks to be paid (the same as the total for a
-            EUR invoice), and `fx_rate` / `fx_rate_date` the ECB rate a USD
-            invoice was converted at (`null` for EUR). It also fires when an issued invoice is voided and
+            EUR invoice), and `fx_rate` / `fx_rate_date` the exchange rate a
+            USD invoice was converted at and the day of the ECB reference rate
+            it is based on (`null` for EUR). It also fires when an issued invoice is voided and
             re-issued under a new number (a discount code applied on Pay): that
             payload additionally carries `replaces_invoice_id`, the id of the
             voided invoice, so the same period arrives a second time and the
@@ -5149,6 +5746,41 @@ components:
         updated_at:
           type: string
           format: date-time
+        customer_read_at:
+          type: [string, 'null']
+          format: date-time
+          description: >-
+            Last time a member of the organization opened the ticket while a
+            reply from Norkeel support on it was unread. One mark for the whole
+            organization. Left out when never set.
+        unread:
+          type: boolean
+          description: >-
+            Whether a reply from Norkeel support (a `provider` message) came
+            after both `customer_read_at` and the organization's own latest
+            message. Present on a read of the ticket (get, list), left out of
+            the ticket a write returns.
+
+    UnreadTicketList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          description: At most 50, the latest reply first.
+          items:
+            type: object
+            required: [id, subject, last_reply_at]
+            properties:
+              id:
+                type: string
+                format: uuid
+              subject:
+                type: string
+              last_reply_at:
+                type: string
+                format: date-time
+                description: When the latest `provider` message was posted.
 
     CreateTicketRequest:
       type: object
@@ -5383,9 +6015,125 @@ components:
           description: Arbitrary event metadata (any JSON value, may be null).
         ip_address:
           type: [string, 'null']
+        location:
+          $ref: '#/components/schemas/IPLocation'
         created_at:
           type: string
           format: date-time
+
+    IPLocation:
+      type: object
+      description: >-
+        Where `ip_address` is, from DB-IP's IP to City Lite database
+        (CC BY 4.0, https://db-ip.com), looked up when the event is read.
+        Absent when there is no address, the address is not public, or no
+        location database is loaded.
+      required: [country_code]
+      properties:
+        country_code:
+          type: string
+          description: ISO 3166-1 alpha-2.
+        country:
+          type: string
+        region:
+          type: string
+        city:
+          type: string
+
+    Announcement:
+      type: object
+      description: A notice from Norkeel to every customer, as the caller sees it.
+      required: [id, title, body, published_at, read]
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+          maxLength: 150
+        body:
+          type: string
+          maxLength: 5000
+          description: Plain text; line breaks are kept.
+        published_at:
+          type: string
+          format: date-time
+        read:
+          type: boolean
+          description: Whether the caller has read it.
+
+    AnnouncementList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Announcement'
+
+    AdminAnnouncement:
+      type: object
+      description: A notice as the admin console lists it.
+      required: [id, title, body, created_by, published_at, read_count]
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+          maxLength: 150
+        body:
+          type: string
+          maxLength: 5000
+        created_by:
+          type: string
+          description: The e-mail of the admin who published it.
+        published_at:
+          type: string
+          format: date-time
+        read_count:
+          type: integer
+          format: int64
+          description: How many logins have read it.
+
+    AdminAnnouncementList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AdminAnnouncement'
+
+    MarkAnnouncementsReadRequest:
+      type: object
+      required: [ids]
+      additionalProperties: false
+      properties:
+        ids:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: string
+            format: uuid
+          description: The notices the bell listed unread.
+
+    CreateAnnouncementRequest:
+      type: object
+      required: [title, body]
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 150
+          description: One line; surrounding white space is trimmed.
+        body:
+          type: string
+          minLength: 1
+          maxLength: 5000
+          description: Plain text; surrounding white space is trimmed.
 
     AuditEventList:
       type: object
@@ -5654,9 +6402,11 @@ components:
         max_connections_per_second:
           type: integer
           minimum: 1
+          maximum: 2147483647
         burst:
           type: integer
           minimum: 1
+          maximum: 2147483647
 
     ClusterNetwork:
       type: object
@@ -5694,6 +6444,7 @@ components:
       properties:
         authorized_cidrs:
           type: array
+          maxItems: 100
           items:
             type: string
           description: >-
@@ -5709,10 +6460,38 @@ components:
             control-plane path itself, which has no public listener. Replaces
             the stored list outright; every entry must be CIDR notation, and a
             bare address is rejected with 422 authorized_cidrs/invalid_cidr.
+            The public endpoint has only an IPv4 address: IPv6 entries count
+            for the kubectl proxy alone, and a list of nothing but IPv6 entries
+            closes the public endpoint to everyone outside the cluster.
         api_server_rate_limit:
           oneOf:
             - $ref: '#/components/schemas/APIServerRateLimit'
             - type: 'null'
+
+    KubeconfigRotation:
+      type: object
+      required: [state, requested_at, download_ready]
+      properties:
+        state:
+          type: string
+          enum: [none, rotating, done]
+          description: >-
+            `none`: no rotation was requested yet. `rotating`: the old files may
+            still work. `done`: the cluster's API refuses the old files, except
+            those from before Norkeel offered rotation.
+        requested_at:
+          type: [string, 'null']
+          format: date-time
+          description: When the rotation was requested.
+        download_ready:
+          type: boolean
+          description: >-
+            False while a rotation holds back `getKubeconfig`, which then
+            answers 409 with the code `rotating`. That ends when the state is
+            `done`, and after five minutes also when it is still `rotating`. In
+            that case the downloaded kubeconfig works, but it can be the old
+            one, which stops when the rotation is carried out: download it again
+            once the state is `done`.
 
     UpgradeRequest:
       type: object
@@ -5753,12 +6532,16 @@ components:
       description: >-
         What the pool reconciler reports. `running` is the settled state: a
         fixed pool runs its desired node count, an autoscaling pool at least
-        its minimum. `scaling` and `scaling-down` mean a fixed pool has fewer
-        or more ready nodes than it asks for, whatever the cause: a new
-        desired count, or a node being replaced. An autoscaling pool reports
-        neither, except while it is suspended (`suspended_at`), when it is
-        held at zero nodes like a fixed pool and reads `scaling-down` until
-        its nodes are gone.
+        its minimum. `scaling` and `scaling-down` mean the pool has fewer or
+        more ready nodes than its target, whatever the cause: for a fixed
+        pool its desired count (a new count, or a node being replaced), for
+        an autoscaling pool above its minimum the count the cluster
+        autoscaler chose. A suspended pool (`suspended_at`) is held at zero
+        nodes and reads `scaling-down` until its nodes are gone. A pool
+        whose new nodes are still joining is not `degraded`: that follows
+        only when they have not joined within about 10 minutes of the last
+        scale-up. A node lost at an unchanged count reads `degraded` after
+        about 15 seconds.
         `degraded` carries `status_message` and clears by itself once the
         nodes recover; it is not terminal.
       enum: [provisioning, running, scaling, scaling-down, degraded, deleting]
@@ -6020,14 +6803,17 @@ components:
           type: integer
           minimum: 1
           maximum: 128
+          description: Set at create. Accepted only when equal to the pool's current value.
         memory_gb:
           type: integer
           minimum: 1
           maximum: 512
+          description: Set at create. Accepted only when equal to the pool's current value.
         disk_gb:
           type: integer
           minimum: 1
           maximum: 2048
+          description: Set at create. Accepted only when equal to the pool's current value.
         min_nodes:
           type: integer
           minimum: 0
@@ -6819,8 +7605,9 @@ components:
     FXRate:
       type: object
       description: >-
-        One published euro foreign exchange reference rate: `rate` units of
-        `currency` to 1 euro.
+        An exchange rate: `rate` units of `currency` to 1 euro, based on the
+        euro foreign exchange reference rate `source` published for
+        `rate_date`.
       required: [currency, rate, rate_date, source]
       properties:
         currency:
@@ -6828,15 +7615,15 @@ components:
           enum: [USD]
         rate:
           type: string
-          description: The rate as a decimal string, as published.
-          example: '1.082'
+          description: The rate as a decimal string.
+          example: '1.105884'
         rate_date:
           type: string
           format: date
-          description: The day the rate was published for.
+          description: The day of the reference rate it is based on.
         source:
           type: string
-          description: The publisher, `ECB` for the European Central Bank.
+          description: The reference rate's publisher, `ECB` for the European Central Bank.
           example: ECB
 
     DunningStatus:
@@ -7133,16 +7920,17 @@ components:
         fx_rate:
           type: [string, 'null']
           description: >-
-            Units of `currency` per 1 EUR the total was converted at, as a
-            decimal string exactly as published (for example `1.0842`);
-            `null` for EUR.
+            The exchange rate the total was converted at: units of
+            `currency` per 1 EUR, a decimal string (for example `1.105884`),
+            based on the `fx_source` reference rate of `fx_rate_date`. `null`
+            for EUR.
         fx_rate_date:
           type: [string, 'null']
           format: date
-          description: The day the rate was published for (`YYYY-MM-DD`); `null` for EUR.
+          description: The day of the reference rate `fx_rate` is based on (`YYYY-MM-DD`); `null` for EUR.
         fx_source:
           type: [string, 'null']
-          description: The rate's publisher, `ECB` (the euro foreign exchange reference rates); `null` for EUR.
+          description: The publisher of the reference rate `fx_rate` is based on, `ECB` (the euro foreign exchange reference rates); `null` for EUR.
         status:
           type: string
           description: >-
