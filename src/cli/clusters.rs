@@ -308,10 +308,11 @@ impl App {
                 )
                 .await?;
                 let path = format!("{}/kubeconfig/rotation", t.path);
-                let mut rotation: Obj<KubeconfigRotation> = Obj::new(
+                let mut rotation: Obj<KubeconfigRotation> =
                     t.c.write(Method::POST, &path, &serde_json::json!({}), &[202])
-                        .await?,
-                )?;
+                        .await
+                        .and_then(Obj::new)
+                        .map_err(rotation_request_err)?;
                 self.eprintln(format_args!(
                     "Rotation of the kubeconfig of {name} accepted."
                 ));
@@ -390,6 +391,7 @@ impl App {
 
     /// Polls until the last requested rotation is done. An answer that says the
     /// API can't read the cluster's state is asked for again: the rotation goes on.
+    /// On this path that is a 500, not the 502 of a machine list.
     async fn wait_rotation(
         &self,
         t: &Target<'_>,
@@ -401,7 +403,7 @@ impl App {
         self.poll(&what, timeout, async || {
             *rotation = match t.c.get(path, &[]).await {
                 Ok(v) => Obj::new(v)?,
-                Err(e) if e.is_unavailable() => {
+                Err(e) if e.is_status(500) || e.is_unavailable() => {
                     return Ok(("state unavailable, retrying".into(), false));
                 }
                 Err(e) => return Err(e),
@@ -474,6 +476,18 @@ impl App {
             ))
         })
         .await
+    }
+}
+
+/// The error a request for a rotation ends with. Only a 4xx says that there is no
+/// rotation: otherwise the API can have asked for it although its answer was lost,
+/// and the old kubeconfigs stop.
+fn rotation_request_err(e: Error) -> Error {
+    match e {
+        Error::Api(ref a) if a.status < 500 => e,
+        e => err!(
+            "{e}\n  The rotation may have started all the same, and then the old kubeconfigs stop working. Run the command again to be sure: that starts a new one."
+        ),
     }
 }
 
