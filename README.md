@@ -60,7 +60,7 @@ KUBECONFIG=~/.kube/web.yaml kubectl get nodes
 norkeel network allow web 203.0.113.7       # a bare address is taken as /32
 norkeel nodepools scale default -c web --nodes 3
 norkeel clusters upgrade web --to 1.34 --wait
-norkeel clusters rotate-kubeconfig web --wait  # when somebody who had the kubeconfig leaves
+norkeel clusters rotate-kubeconfig web --wait
 norkeel clusters delete web                  # asks you to type the name; --yes in scripts
 ```
 
@@ -73,7 +73,8 @@ cluster gets its admin kubeconfig unless you pass `--via-api`.
 
 An admin kubeconfig works until it expires, also for somebody who has left the
 organization. `norkeel clusters rotate-kubeconfig` gives the cluster a new one
-and stops the ones downloaded before.
+and stops the ones downloaded before, except those from before Norkeel offered
+rotation.
 
 ## Settings
 

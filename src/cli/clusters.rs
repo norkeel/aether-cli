@@ -36,15 +36,16 @@ minor, or exactly the next minor (1.33 → 1.34, not 1.35). Node pools roll
 after the control plane, all at the same time. In each pool one node after the
 other is replaced, and that takes about 10 minutes per node.";
 
-const ROTATE_ABOUT: &str = "Give a cluster a new admin kubeconfig. Every admin kubeconfig that was
-downloaded before stops working, in CI pipelines too, and so do the client
-certificates that the cluster signed for its users. Do this when somebody who
-had the kubeconfig leaves, or when it may have been exposed.
+const ROTATE_ABOUT: &str = "Give a cluster a new admin kubeconfig. The ones downloaded before stop
+working, in CI pipelines too, and so do the client certificates that the
+cluster signed for its users. Only those from before Norkeel offered rotation
+work until they expire. Do this when somebody who had the kubeconfig leaves, or
+when it may have been exposed.
 
-Nodes and workloads keep running. ServiceAccount tokens, and kubeconfigs
-through the Norkeel API, keep working; those are revoked in the Bridge under
-API tokens. An admin kubeconfig from before Norkeel offered rotation works
-until it expires.
+Nodes and workloads keep running. The cluster's Kubernetes API restarts, so
+open watches, logs and exec sessions end once. ServiceAccount tokens and
+kubeconfigs through the Norkeel API keep working: delete the ServiceAccount, or
+revoke the token in the Bridge under API tokens.
 
 The cluster has to be running, and it takes a few minutes. On a terminal you
 are asked to type the cluster's name; in a script pass --yes.
@@ -182,7 +183,7 @@ fn rotation_fields(r: &KubeconfigRotation) -> Vec<(String, String)> {
         ("State".into(), r.state.clone()),
         (
             "Requested".into(),
-            r.requested_at.as_deref().map(rfc3339).unwrap_or_default(),
+            rfc3339(r.requested_at.as_deref().unwrap_or_default()),
         ),
     ]
 }
@@ -302,7 +303,7 @@ impl App {
                     yes,
                     name,
                     &format!("rotate the kubeconfig of cluster {name:?}"),
-                    &format!("Every admin kubeconfig of cluster {name:?} that was downloaded before stops working."),
+                    &format!("Every admin kubeconfig of cluster {name:?} that was downloaded before stops working, except those from before Norkeel offered rotation."),
                     "the kubeconfig was not rotated",
                 )
                 .await?;
@@ -315,17 +316,13 @@ impl App {
                     "Rotation of the kubeconfig of {name} accepted."
                 ));
                 if let Some(timeout) = wait {
-                    rotation = self.wait_rotation(&t, timeout, &path, rotation).await?;
+                    self.wait_rotation(&t, timeout, &path, &mut rotation)
+                        .await?;
                 }
                 // norkeel kubeconfig gives the admin kubeconfig of a public cluster only.
                 if t.cluster.v.is_public() {
-                    let when = if wait.is_some() {
-                        "now"
-                    } else {
-                        "in a few minutes"
-                    };
                     self.eprintln(format_args!(
-                        "Download the new one {when}: norkeel kubeconfig {name} -f FILE"
+                        "Once it is done, download the new one: norkeel kubeconfig {name} -f FILE"
                     ));
                 }
                 self.print_object(&rotation.raw, || rotation_fields(&rotation.v))
@@ -398,23 +395,20 @@ impl App {
         t: &Target<'_>,
         timeout: Duration,
         path: &str,
-        mut rotation: Obj<KubeconfigRotation>,
-    ) -> Result<Obj<KubeconfigRotation>> {
+        rotation: &mut Obj<KubeconfigRotation>,
+    ) -> Result<()> {
         let what = format!("kubeconfig of {}", t.cluster.v.name);
         self.poll(&what, timeout, async || {
-            rotation = match t.c.get(path, &[]).await {
+            *rotation = match t.c.get(path, &[]).await {
                 Ok(v) => Obj::new(v)?,
-                Err(e) if is_unavailable(&e) => {
+                Err(e) if e.is_unavailable() => {
                     return Ok(("state unavailable, retrying".into(), false));
                 }
                 Err(e) => return Err(e),
             };
-            let state = rotation.v.state.clone();
-            let done = state == ROTATION_DONE;
-            Ok((state, done))
+            Ok((rotation.v.state.clone(), rotation.v.state == ROTATION_DONE))
         })
-        .await?;
-        Ok(rotation)
+        .await
     }
 
     /// Polls until every node of the cluster's running pools is Ready on the
@@ -461,7 +455,7 @@ impl App {
                             false,
                         ));
                     }
-                    Err(e) if is_unavailable(&e) => {
+                    Err(e) if e.is_unavailable() => {
                         return Ok(("machine list unavailable, retrying".into(), false));
                     }
                     Err(e) => return Err(e),
@@ -481,12 +475,6 @@ impl App {
         })
         .await
     }
-}
-
-/// Whether the API could not read from Kubernetes (502), or a backend or gateway
-/// did not answer (503, 504): a wait asks again.
-fn is_unavailable(e: &Error) -> bool {
-    e.is_status(502) || e.is_status(503) || e.is_status(504)
 }
 
 /// The error a wait ends with when the cluster fails or is being deleted.
