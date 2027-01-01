@@ -117,17 +117,23 @@ async fn clusters_delete_needs_confirmation() {
 
     h.run(&["clusters", "delete", "web"])
         .await
-        .fails_with("--yes");
+        .fails_with(r#"refusing to delete cluster "web" without --yes"#);
     assert_eq!(h.api.cluster(c).unwrap()["status"], "running");
 
     (h.terminal, h.stdin) = (true, "wrong\n".into());
     h.run(&["clusters", "delete", "web"])
         .await
-        .fails_with("did not match");
+        .fails_with("the name did not match; nothing was deleted");
 
     h.stdin = "web\n".into();
     let r = h.run(&["clusters", "delete", "web", "--wait"]).await.ok();
-    assert!(r.err.contains("deleted"), "{:?}", r.err);
+    assert!(
+        r.err.starts_with(
+            r#"This deletes cluster "web" and everything on it. Type its name to confirm: "#
+        ) && r.err.contains("cluster web: deleted"),
+        "{:?}",
+        r.err
+    );
     assert!(h.api.cluster(c).is_none(), "cluster still present");
 }
 

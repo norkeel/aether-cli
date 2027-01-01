@@ -502,7 +502,7 @@ impl App {
                 let wait = wait.timeout()?;
                 let p = self.resolve_pool(&cluster, &pool).await?;
                 let name = &p.pool.v.name;
-                self.confirm(yes, "node pool", name).await?;
+                self.confirm_delete(yes, "node pool", name).await?;
                 p.t.c.delete(&p.path()).await?;
                 self.eprintln(format_args!("Node pool {name} is being deleted."));
                 let Some(timeout) = wait else {

@@ -59,6 +59,12 @@ impl Error {
     pub fn is_not_found(&self) -> bool {
         self.is_status(404)
     }
+
+    /// Whether the API could not read from Kubernetes (502), or a backend or
+    /// gateway did not answer (503, 504): a wait asks again.
+    pub fn is_unavailable(&self) -> bool {
+        self.is_status(502) || self.is_status(503) || self.is_status(504)
+    }
 }
 
 /// Builds an [`Error::Msg`] with `format!` syntax.

@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::fake::*;
 
@@ -420,4 +421,298 @@ async fn clusters_delete_wait_stops_on_failed_teardown() {
     h.run(&["clusters", "delete", "web", "-y", "--wait"])
         .await
         .fails_with("cluster web is failed: volumes still attached");
+}
+
+/// What the fake answers a rotation with, and a read once it is done.
+fn rotation(state: &str) -> Value {
+    json!({"state": state, "requested_at": "2027-01-01T04:00:00.25Z", "download_ready": state == "done"})
+}
+
+/// How stderr tells a public cluster's user to download the new kubeconfig.
+const DOWNLOAD_HINT: &str = "norkeel kubeconfig ";
+
+/// The body of the rotation a command asked for, if it asked for one.
+fn rotation_sent(h: &Harness, cluster: Uuid) -> Option<Value> {
+    h.api
+        .body("POST", &format!("/clusters/{cluster}/kubeconfig/rotation"))
+}
+
+// Without --wait the command asks for the rotation and shows the API's answer.
+#[tokio::test]
+async fn clusters_rotate_kubeconfig_with_yes() {
+    let h = Harness::new().await.signed_in();
+    let web = h.api.add_cluster("web", true);
+    let db = h.api.add_cluster("db", true);
+    for yes in ["--yes", "-y"] {
+        h.api.st().bodies.clear();
+        let r = h
+            .run(&["clusters", "rotate-kubeconfig", "web", yes])
+            .await
+            .ok();
+        assert_eq!(rotation_sent(&h, web), Some(json!({})), "{yes}");
+        assert_eq!(
+            squash(&r.out),
+            "State: rotating\nRequested: 2027-01-01T04:00:00Z\n"
+        );
+        assert!(
+            r.err
+                .starts_with("Rotation of the kubeconfig of web accepted.\n")
+                && r.err.ends_with(": norkeel kubeconfig web -f FILE\n"),
+            "{:?}",
+            r.err
+        );
+    }
+    assert_eq!(rotation_sent(&h, db), None, "another cluster was rotated");
+    assert_eq!(
+        h.api.query(&format!("/clusters/{web}/kubeconfig/rotation")),
+        None,
+        "the state was read without --wait"
+    );
+}
+
+// -o json prints the API's own answer, also the fields the table leaves out:
+// the last one read with --wait. Everything else goes to stderr.
+#[tokio::test]
+async fn clusters_rotate_kubeconfig_json() {
+    let h = Harness::new().await.signed_in();
+    h.api.add_cluster("web", true);
+    let args = [
+        "clusters",
+        "rotate-kubeconfig",
+        "web",
+        "--yes",
+        "-o",
+        "json",
+        "--wait",
+    ];
+    for (args, state) in [(&args[..6], "rotating"), (&args[..], "done")] {
+        let r = h.run(args).await.ok();
+        let got: Value = serde_json::from_str(&r.out).unwrap();
+        assert_eq!(got, rotation(state), "{args:?}");
+    }
+}
+
+#[tokio::test]
+async fn clusters_rotate_kubeconfig_needs_confirmation() {
+    let mut h = Harness::new().await.signed_in();
+    let c = h.api.add_cluster("web", false);
+    let id = c.to_string();
+
+    let r = h
+        .run(&["clusters", "rotate-kubeconfig", "web"])
+        .await
+        .fails_with(
+            r#"refusing to rotate the kubeconfig of cluster "web" without --yes (standard input is not a terminal)"#,
+        );
+    assert!(!r.err.contains("Type its name"), "{:?}", r.err);
+
+    h.terminal = true;
+    // The name is asked for also when the cluster was given by its id.
+    for (cluster, typed) in [
+        ("web", "wrong\n"),
+        ("web", "y\n"),
+        ("web", "\n"),
+        ("web", ""),
+        (&id, &id),
+    ] {
+        h.stdin = typed.into();
+        let r = h
+            .run(&["clusters", "rotate-kubeconfig", cluster])
+            .await
+            .fails_with("the name did not match; the kubeconfig was not rotated");
+        assert!(r.out.is_empty(), "{typed:?}: {:?}", r.out);
+    }
+    assert_eq!(rotation_sent(&h, c), None, "rotated without confirmation");
+
+    for cluster in ["web", &id] {
+        h.api.st().bodies.clear();
+        h.stdin = "web\n".into();
+        let r = h
+            .run(&["clusters", "rotate-kubeconfig", cluster])
+            .await
+            .ok();
+        assert!(
+            r.err
+                .starts_with(r#"Every admin kubeconfig of cluster "web" that was downloaded before stops working"#)
+                && r.err.contains(" Type its name to confirm: "),
+            "{:?}",
+            r.err
+        );
+        assert_eq!(rotation_sent(&h, c), Some(json!({})), "{cluster}");
+    }
+}
+
+// A rotation the API refuses is not waited for, and there is no new
+// kubeconfig to download.
+#[tokio::test]
+async fn clusters_rotate_kubeconfig_errors() {
+    let h = Harness::new().await.signed_in();
+    let c = h.api.add_cluster("web", true);
+    h.api
+        .edit_cluster(c, |c| c["status"] = json!("provisioning"));
+    let args = ["clusters", "rotate-kubeconfig", "web", "--yes", "--wait"];
+    let r = h
+        .run(&args)
+        .await
+        .fails_with("Cluster is not yet ready. Current status: provisioning (409 not_ready)");
+    assert!(
+        r.out.is_empty() && !r.err.contains("accepted") && !r.err.contains(DOWNLOAD_HINT),
+        "{r:?}"
+    );
+
+    // The wait goes on through these, but the request itself is not repeated.
+    h.api.edit_cluster(c, |c| c["status"] = json!("running"));
+    h.api.fail(
+        "POST /api/v1/organizations/*/clusters/*/kubeconfig/rotation",
+        503,
+    );
+    h.run(&args)
+        .await
+        .fails_with("injected failure (503 injected)");
+    assert!(h.api.st().rotations.is_empty(), "asked for it again");
+    assert_eq!(
+        h.api.query(&format!("/clusters/{c}/kubeconfig/rotation")),
+        None,
+        "waited for a rotation the API refused"
+    );
+
+    h.run(&["clusters", "rotate-kubeconfig", "nope", "--yes"])
+        .await
+        .fails_with(r#"no cluster named "nope""#);
+
+    // A wait that would give up at once is refused before anything is sent.
+    let before = h.api.request_count();
+    h.run(&[&args[..], &["--timeout", "0s"]].concat())
+        .await
+        .fails_with("--timeout must be positive");
+    assert_eq!(h.api.request_count(), before);
+}
+
+#[tokio::test]
+async fn clusters_rotate_kubeconfig_wait() {
+    let h = Harness::new().await.signed_in();
+    h.api.add_cluster("web", true);
+    let r = h
+        .run(&["clusters", "rotate-kubeconfig", "web", "--yes", "--wait"])
+        .await
+        .ok();
+    assert!(
+        r.err.starts_with(
+            "Rotation of the kubeconfig of web accepted.\n\
+             kubeconfig of web: rotating\n\
+             kubeconfig of web: done\n"
+        ) && r.err.ends_with(": norkeel kubeconfig web -f FILE\n"),
+        "{:?}",
+        r.err
+    );
+    assert_eq!(
+        squash(&r.out),
+        "State: done\nRequested: 2027-01-01T04:00:00Z\n"
+    );
+
+    // The API has no time for a rotation that somebody asked for by hand.
+    h.api.st().on_rotation_get = Some(Box::new(|r| r["requested_at"] = Value::Null));
+    let r = h
+        .run(&["clusters", "rotate-kubeconfig", "web", "--yes", "--wait"])
+        .await
+        .ok();
+    assert_eq!(squash(&r.out), "State: done\nRequested:\n");
+}
+
+// norkeel kubeconfig gives a private cluster's proxy kubeconfig, which a
+// rotation leaves alone: there is nothing to download again.
+#[tokio::test]
+async fn clusters_rotate_kubeconfig_private_has_no_download_hint() {
+    let h = Harness::new().await.signed_in();
+    h.api.add_cluster("db", false);
+    // A cluster whose endpoint the API does not name is private.
+    let old = h.api.add_cluster("old", false);
+    h.api.edit_cluster(old, |c| {
+        c.as_object_mut().unwrap().remove("public_endpoint");
+    });
+    let args = ["clusters", "rotate-kubeconfig", "", "--yes", "--wait"];
+    for name in ["db", "old"] {
+        for n in [4, 5] {
+            let mut args = args[..n].to_vec();
+            args[2] = name;
+            let r = h.run(&args).await.ok();
+            assert!(r.err.contains("accepted"), "{args:?}: {:?}", r.err);
+            assert!(!r.err.contains(DOWNLOAD_HINT), "{args:?}: {:?}", r.err);
+        }
+    }
+}
+
+// The API cannot read the state for a moment (it answers 500 when it does not
+// reach the management cluster), or a gateway does not reach the API: the
+// rotation goes on, and so does the wait.
+#[tokio::test]
+async fn clusters_rotate_kubeconfig_wait_retries() {
+    for code in [500, 502, 503, 504] {
+        let h = Harness::new().await.signed_in();
+        h.api.add_cluster("web", true);
+        h.api.fail(
+            "GET /api/v1/organizations/*/clusters/*/kubeconfig/rotation",
+            code,
+        );
+        let r = h
+            .run(&["clusters", "rotate-kubeconfig", "web", "--yes", "--wait"])
+            .await
+            .ok();
+        let want = "kubeconfig of web: state unavailable, retrying\n\
+                    kubeconfig of web: rotating\n\
+                    kubeconfig of web: done\n";
+        assert!(r.err.contains(want), "{code}: {:?}", r.err);
+        assert!(squash(&r.out).contains("State: done"), "{code}: {r:?}");
+    }
+}
+
+// Any other answer ends the wait, such as for a cluster that was deleted.
+#[tokio::test]
+async fn clusters_rotate_kubeconfig_wait_stops_on_other_errors() {
+    for code in [403, 404] {
+        let h = Harness::new().await.signed_in();
+        h.api.add_cluster("web", true);
+        h.api.fail(
+            "GET /api/v1/organizations/*/clusters/*/kubeconfig/rotation",
+            code,
+        );
+        let r = h
+            .run(&["clusters", "rotate-kubeconfig", "web", "--yes", "--wait"])
+            .await
+            .fails_with(&format!("injected failure ({code} injected)"));
+        assert!(
+            r.out.is_empty() && !r.err.contains(DOWNLOAD_HINT),
+            "{code}: {r:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn clusters_rotate_kubeconfig_wait_times_out() {
+    let h = Harness::new().await.signed_in();
+    h.api.add_cluster("web", true);
+    h.api.st().on_rotation_get = Some(Box::new(|r| *r = rotation("rotating")));
+    let r = h
+        .run(&[
+            "clusters",
+            "rotate-kubeconfig",
+            "web",
+            "--yes",
+            "--wait",
+            "--timeout",
+            "500ms",
+        ])
+        .await
+        .fails_with(
+            r#"gave up waiting for kubeconfig of web after 500ms (last status "rotating"); the operation goes on in the background"#,
+        );
+    // The state is printed once, not on every poll, and the old kubeconfig
+    // could still be the one to download.
+    assert_eq!(
+        r.err.matches("kubeconfig of web: rotating").count(),
+        1,
+        "{:?}",
+        r.err
+    );
+    assert!(r.out.is_empty() && !r.err.contains(DOWNLOAD_HINT), "{r:?}");
 }

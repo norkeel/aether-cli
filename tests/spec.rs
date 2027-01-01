@@ -126,6 +126,11 @@ fn response_models_match_the_spec() {
         schema("UpgradeResponse"),
     );
     check(
+        "KubeconfigRotation",
+        read_fields::<KubeconfigRotation>(),
+        schema("KubeconfigRotation"),
+    );
+    check(
         "ValidationError",
         read_fields::<ValidationError>(),
         schema("ValidationError"),

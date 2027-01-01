@@ -60,6 +60,7 @@ KUBECONFIG=~/.kube/web.yaml kubectl get nodes
 norkeel network allow web 203.0.113.7       # a bare address is taken as /32
 norkeel nodepools scale default -c web --nodes 3
 norkeel clusters upgrade web --to 1.34 --wait
+norkeel clusters rotate-kubeconfig web --wait
 norkeel clusters delete web                  # asks you to type the name; --yes in scripts
 ```
 
@@ -69,6 +70,11 @@ A cluster is private unless created with `--public-endpoint` (billed, and
 cannot be changed later). `norkeel kubeconfig` reaches a private cluster
 through the Norkeel API, with a new token pinned to that cluster; a public
 cluster gets its admin kubeconfig unless you pass `--via-api`.
+
+An admin kubeconfig works until it expires, also for somebody who has left the
+organization. `norkeel clusters rotate-kubeconfig` gives the cluster a new one
+and stops the ones downloaded before, except those from before Norkeel offered
+rotation.
 
 ## Settings
 

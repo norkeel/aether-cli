@@ -1,4 +1,4 @@
-//! norkeel clusters: list, get, create, upgrade, delete.
+//! norkeel clusters: list, get, create, upgrade, rotate-kubeconfig, delete.
 
 use std::time::Duration;
 
@@ -11,8 +11,8 @@ use crate::duration::GoDuration;
 use crate::err;
 use crate::error::{Error, Result};
 use crate::models::{
-    Cluster, CreateClusterRequest, MACHINE_READY, Machine, NodePool, UpgradeRequest,
-    UpgradeResponse, cluster_status,
+    Cluster, CreateClusterRequest, KubeconfigRotation, MACHINE_READY, Machine, NodePool,
+    ROTATION_DONE, UpgradeRequest, UpgradeResponse, cluster_status,
 };
 use crate::output::Table;
 
@@ -35,6 +35,24 @@ const UPGRADE_ABOUT: &str =
 minor, or exactly the next minor (1.33 → 1.34, not 1.35). Node pools roll
 after the control plane, all at the same time. In each pool one node after the
 other is replaced, and that takes about 10 minutes per node.";
+
+const ROTATE_ABOUT: &str = "Give a cluster a new admin kubeconfig. The ones downloaded before stop
+working, in CI pipelines too, and so do the client certificates that the
+cluster signed for its users. Only those from before Norkeel offered rotation
+work until they expire. Do this when somebody who had the kubeconfig leaves, or
+when it may have been exposed. It stops the file, not what was done with it: if
+somebody you don't trust may have used it, rotate, back up your data, then
+replace the cluster and the passwords and keys that were in its Secrets.
+
+Nodes and workloads keep running. The cluster's Kubernetes API restarts, so
+open watches, logs and exec sessions end once. ServiceAccount tokens and
+kubeconfigs through the Norkeel API keep working: delete the ServiceAccount, or
+revoke the token in the Bridge under API tokens.
+
+The cluster has to be running, and it takes a few minutes. On a terminal you
+are asked to type the cluster's name; in a script pass --yes.
+
+  norkeel clusters rotate-kubeconfig my-cluster --wait";
 
 const DELETE_ABOUT: &str =
     "Delete a cluster, its node pools, volumes and load balancers. This cannot
@@ -81,6 +99,19 @@ pub enum ClustersCmd {
         /// target version, e.g. 1.34 (see `norkeel versions`)
         #[arg(long, required = true, value_name = "VERSION")]
         to: String,
+        #[command(flatten)]
+        wait: WaitArgs,
+    },
+    /// Replace a cluster's admin kubeconfig, so that the old ones stop working
+    #[command(
+        long_about = ROTATE_ABOUT,
+        mut_arg("wait", |a| a.help("wait until the old admin kubeconfigs have stopped working"))
+    )]
+    RotateKubeconfig {
+        cluster: String,
+        /// do not ask for confirmation
+        #[arg(short, long)]
+        yes: bool,
         #[command(flatten)]
         wait: WaitArgs,
     },
@@ -147,6 +178,16 @@ fn cluster_fields(c: &Cluster) -> Vec<(String, String)> {
         ("Created".into(), rfc3339(&c.created_at)),
     ]);
     p
+}
+
+fn rotation_fields(r: &KubeconfigRotation) -> Vec<(String, String)> {
+    vec![
+        ("State".into(), r.state.clone()),
+        (
+            "Requested".into(),
+            rfc3339(r.requested_at.as_deref().unwrap_or_default()),
+        ),
+    ]
 }
 
 /// Whether an observed version ("v1.34.2" or "1.34.2") is the target, given
@@ -256,11 +297,44 @@ impl App {
                 }
                 self.print_cluster(&t.cluster)
             }
+            ClustersCmd::RotateKubeconfig { cluster, yes, wait } => {
+                let wait = wait.timeout()?;
+                let t = self.resolve_cluster(&cluster).await?;
+                let name = &t.cluster.v.name;
+                self.confirm(
+                    yes,
+                    name,
+                    &format!("rotate the kubeconfig of cluster {name:?}"),
+                    &format!("Every admin kubeconfig of cluster {name:?} that was downloaded before stops working, except those from before Norkeel offered rotation."),
+                    "the kubeconfig was not rotated",
+                )
+                .await?;
+                let path = format!("{}/kubeconfig/rotation", t.path);
+                let mut rotation: Obj<KubeconfigRotation> =
+                    t.c.write(Method::POST, &path, &serde_json::json!({}), &[202])
+                        .await
+                        .and_then(Obj::new)
+                        .map_err(rotation_request_err)?;
+                self.eprintln(format_args!(
+                    "Rotation of the kubeconfig of {name} accepted."
+                ));
+                if let Some(timeout) = wait {
+                    self.wait_rotation(&t, timeout, &path, &mut rotation)
+                        .await?;
+                }
+                // norkeel kubeconfig gives the admin kubeconfig of a public cluster only.
+                if t.cluster.v.is_public() {
+                    self.eprintln(format_args!(
+                        "Download the new one after the rotation: norkeel kubeconfig {name} -f FILE"
+                    ));
+                }
+                self.print_object(&rotation.raw, || rotation_fields(&rotation.v))
+            }
             ClustersCmd::Delete { cluster, yes, wait } => {
                 let wait = wait.timeout()?;
                 let t = self.resolve_cluster(&cluster).await?;
                 let name = &t.cluster.v.name;
-                self.confirm(yes, "cluster", name).await?;
+                self.confirm_delete(yes, "cluster", name).await?;
                 t.c.delete(&t.path).await?;
                 self.eprintln(format_args!("Cluster {name} is being deleted."));
                 let Some(timeout) = wait else {
@@ -317,6 +391,30 @@ impl App {
         Ok(cl)
     }
 
+    /// Polls until the last requested rotation is done. An answer that says the
+    /// API can't read the cluster's state is asked for again: the rotation goes on.
+    /// On this path that is a 500, not the 502 of a machine list.
+    async fn wait_rotation(
+        &self,
+        t: &Target<'_>,
+        timeout: Duration,
+        path: &str,
+        rotation: &mut Obj<KubeconfigRotation>,
+    ) -> Result<()> {
+        let what = format!("kubeconfig of {}", t.cluster.v.name);
+        self.poll(&what, timeout, async || {
+            *rotation = match t.c.get(path, &[]).await {
+                Ok(v) => Obj::new(v)?,
+                Err(e) if e.is_status(500) || e.is_unavailable() => {
+                    return Ok(("state unavailable, retrying".into(), false));
+                }
+                Err(e) => return Err(e),
+            };
+            Ok((rotation.v.state.clone(), rotation.v.state == ROTATION_DONE))
+        })
+        .await
+    }
+
     /// Polls until every node of the cluster's running pools is Ready on the
     /// version the control plane reached: the nodes roll after it. A machine
     /// list the API could not read from Kubernetes (502, or 503/504 from a
@@ -361,7 +459,7 @@ impl App {
                             false,
                         ));
                     }
-                    Err(e) if e.is_status(502) || e.is_status(503) || e.is_status(504) => {
+                    Err(e) if e.is_unavailable() => {
                         return Ok(("machine list unavailable, retrying".into(), false));
                     }
                     Err(e) => return Err(e),
@@ -380,6 +478,18 @@ impl App {
             ))
         })
         .await
+    }
+}
+
+/// The error a request for a rotation ends with. Only a 4xx says that there is no
+/// rotation: otherwise the API can have asked for it although its answer was lost,
+/// and the old kubeconfigs stop.
+fn rotation_request_err(e: Error) -> Error {
+    match e {
+        Error::Api(ref a) if a.status < 500 => e,
+        e => err!(
+            "{e}\n  The rotation may have started all the same, and then the old kubeconfigs stop working. Run the command again to be sure: that starts a new one."
+        ),
     }
 }
 

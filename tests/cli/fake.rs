@@ -39,6 +39,8 @@ pub struct State {
     pub clusters: HashMap<Uuid, Value>,
     pub pools: HashMap<Uuid, Vec<Value>>,
     pub networks: HashMap<Uuid, Value>,
+    /// The last kubeconfig rotation of a cluster that had one.
+    pub rotations: HashMap<Uuid, Value>,
     /// GETs of a deleting cluster or pool before it 404s.
     pub gets_until_gone: HashMap<Uuid, i32>,
     /// Each write request body by "METHOD path".
@@ -58,6 +60,7 @@ pub struct State {
     /// every call.
     pub on_cluster_get: Option<Hook>,
     pub on_pool_get: Option<Hook>,
+    pub on_rotation_get: Option<Hook>,
     /// When set, replaces a pool's machine list. By default a pool has
     /// current_nodes machines, Ready on the version the control plane
     /// reports.
@@ -578,6 +581,34 @@ fn serve_cluster(
                 headers,
                 body: kc,
             }
+        }
+        ["kubeconfig", "rotation"] if method == "POST" => {
+            let status = st.clusters[&id]["status"].as_str().unwrap_or_default();
+            if status != "running" {
+                let msg = format!("Cluster is not yet ready. Current status: {status}");
+                return api_error(409, "not_ready", &msg, vec![]);
+            }
+            let r = json!({"state": "rotating", "requested_at": "2027-01-01T04:00:00.25Z", "download_ready": false});
+            st.rotations.insert(id, r.clone());
+            write_json(202, &r)
+        }
+        ["kubeconfig", "rotation"] if method == "GET" => {
+            let mut hook = st.on_rotation_get.take();
+            let r = st.rotations.entry(id).or_insert_with(
+                || json!({"state": "none", "requested_at": null, "download_ready": true}),
+            );
+            let rotating = r["state"] == "rotating";
+            if let Some(h) = hook.as_mut() {
+                h(r);
+            }
+            let answer = write_json(200, r);
+            if rotating {
+                // The next read finds it done.
+                r["state"] = json!("done");
+                r["download_ready"] = json!(true);
+            }
+            st.on_rotation_get = hook;
+            answer
         }
         ["nodepools"] if method == "GET" => {
             let items = st.pools.get(&id).cloned().unwrap_or_default();

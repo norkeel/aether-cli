@@ -516,30 +516,48 @@ impl App {
         }
     }
 
-    /// Asks the user to type `name` before a delete. --yes skips it; without a
-    /// terminal there is nobody to ask, so the command refuses.
-    async fn confirm(&self, yes: bool, kind: &str, name: &str) -> Result<()> {
+    /// Asks the user to type `name` before a delete.
+    async fn confirm_delete(&self, yes: bool, kind: &str, name: &str) -> Result<()> {
+        self.confirm(
+            yes,
+            name,
+            &format!("delete {kind} {name:?}"),
+            &format!("This deletes {kind} {name:?} and everything on it."),
+            "nothing was deleted",
+        )
+        .await
+    }
+
+    /// Asks the user to type `name` before `action`. --yes skips it; without a
+    /// terminal there is nobody to ask, so the command refuses. `unchanged` is
+    /// what an answer other than the name ends with.
+    async fn confirm(
+        &self,
+        yes: bool,
+        name: &str,
+        action: &str,
+        warning: &str,
+        unchanged: &str,
+    ) -> Result<()> {
         if yes {
             return Ok(());
         }
         if !(self.io.is_terminal)() {
             return Err(err!(
-                "refusing to delete {kind} {name:?} without --yes (standard input is not a terminal)"
+                "refusing to {action} without --yes (standard input is not a terminal)"
             ));
         }
-        self.eprint(format_args!(
-            "This deletes {kind} {name:?} and everything on it. Type its name to confirm: "
-        ));
+        self.eprint(format_args!("{warning} Type its name to confirm: "));
         let line = match self.read_line().await {
             Err(Error::Interrupted) => {
                 self.eprintln("");
-                return Err("interrupted; nothing was deleted".into());
+                return Err(err!("interrupted; {unchanged}"));
             }
             Err(_) => String::new(),
             Ok(l) => l,
         };
         if line.trim() != name {
-            return Err("the name did not match; nothing was deleted".into());
+            return Err(err!("the name did not match; {unchanged}"));
         }
         Ok(())
     }
