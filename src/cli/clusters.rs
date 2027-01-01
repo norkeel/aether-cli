@@ -323,7 +323,7 @@ impl App {
                 // norkeel kubeconfig gives the admin kubeconfig of a public cluster only.
                 if t.cluster.v.is_public() {
                     self.eprintln(format_args!(
-                        "Once it is done, download the new one: norkeel kubeconfig {name} -f FILE"
+                        "Download the new one after the rotation: norkeel kubeconfig {name} -f FILE"
                     ));
                 }
                 self.print_object(&rotation.raw, || rotation_fields(&rotation.v))
